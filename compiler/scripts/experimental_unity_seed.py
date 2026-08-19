@@ -56,6 +56,14 @@ RING_KEYWORDS = {
     "requires",
     "unsafe",
 }
+COMPILER_MAIN_ENTRY_CONTRACT = (
+    "use cli::{cli_main}\n"
+    "\n"
+    "fn main() {\n"
+    "    cli_main()\n"
+    "}\n"
+)
+COMPILER_MAIN_REPLACEMENT = "fn main() { cli::cli_main() }\n"
 
 
 class UnitySeedError(ValueError):
@@ -265,7 +273,14 @@ def _rewrite_sibling_uses(source: str, sibling_names: set[str]) -> str:
     return "".join(rewritten)
 
 
-def _render_selection(selection: _Selection) -> str:
+def _render_selection(selection: _Selection, compiler_main: bool = False) -> str:
+    entry = _read_lf(selection.entry)
+    if compiler_main and entry != COMPILER_MAIN_ENTRY_CONTRACT:
+        raise UnitySeedError(
+            "compiler-main entry contract mismatch: expected the exact "
+            "LF-normalized compiler/main.ring entry"
+        )
+
     sibling_names = {path.stem for path in selection.modules}
     pieces: list[str] = []
     for module in selection.modules:
@@ -275,7 +290,7 @@ def _render_selection(selection: _Selection) -> str:
         if body and not body.endswith("\n"):
             pieces.append("\n")
         pieces.append("}\n\n")
-    pieces.append(_read_lf(selection.entry))
+    pieces.append(COMPILER_MAIN_REPLACEMENT if compiler_main else entry)
     return "".join(pieces)
 
 
@@ -283,10 +298,14 @@ def render_unity_source(
     source_dir: str | os.PathLike[str],
     entry: str | os.PathLike[str] = "main.ring",
     includes: Sequence[str | os.PathLike[str]] | None = None,
+    compiler_main: bool = False,
 ) -> str:
     """Return canonical LF unity source without writing it."""
 
-    return _render_selection(_select_sources(source_dir, entry, includes))
+    return _render_selection(
+        _select_sources(source_dir, entry, includes),
+        compiler_main=compiler_main,
+    )
 
 
 def write_unity_source(
@@ -294,6 +313,7 @@ def write_unity_source(
     entry: str | os.PathLike[str],
     output: str | os.PathLike[str],
     includes: Sequence[str | os.PathLike[str]] | None = None,
+    compiler_main: bool = False,
 ) -> None:
     """Write canonical LF unity source after proving no source is overwritten."""
 
@@ -313,7 +333,7 @@ def write_unity_source(
     if output_path.exists() and not output_path.is_file():
         raise UnitySeedError(f"output is not a regular file: {output_path}")
 
-    rendered = _render_selection(selection)
+    rendered = _render_selection(selection, compiler_main=compiler_main)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(rendered)
@@ -330,6 +350,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--entry", default="main.ring", help="entry filename")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
+        "--compiler-main",
+        action="store_true",
+        help=(
+            "replace only the exact compiler/main.ring entry with a qualified "
+            "root main after wrapping modules"
+        ),
+    )
+    parser.add_argument(
         "--include",
         nargs="+",
         metavar="FILE",
@@ -342,7 +370,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        write_unity_source(args.source_dir, args.entry, args.output, args.include)
+        write_unity_source(
+            args.source_dir,
+            args.entry,
+            args.output,
+            args.include,
+            compiler_main=args.compiler_main,
+        )
     except UnitySeedError as exc:
         parser.error(str(exc))
     return 0

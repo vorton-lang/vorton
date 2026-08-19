@@ -6,6 +6,7 @@ from pathlib import Path
 
 from experimental_unity_seed import (
     UnitySeedError,
+    main as unity_seed_main,
     render_unity_source,
     write_unity_source,
 )
@@ -13,6 +14,13 @@ from experimental_unity_seed import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_TMP_ROOT = REPO_ROOT / "tmp-unity-seed-probe" / "unit-tests"
+COMPILER_MAIN_ENTRY = (
+    "use cli::{cli_main}\n"
+    "\n"
+    "fn main() {\n"
+    "    cli_main()\n"
+    "}\n"
+)
 
 
 class ExperimentalUnitySeedTests(unittest.TestCase):
@@ -181,6 +189,76 @@ class ExperimentalUnitySeedTests(unittest.TestCase):
         write_unity_source(self.source_dir, "main.ring", output, includes=[])
 
         self.assertEqual(output.read_bytes(), b"fn main() {\n  print(7)\n}\n")
+
+    def test_compiler_main_mode_accepts_only_the_lf_normalized_contract(self) -> None:
+        self.write_source("main.ring", COMPILER_MAIN_ENTRY.replace("\n", "\r\n"))
+        self.write_source("cli.ring", "pub fn cli_main() { print(7) }\n")
+
+        rendered = render_unity_source(
+            self.source_dir,
+            "main.ring",
+            compiler_main=True,
+        )
+
+        self.assertEqual(
+            rendered,
+            "pub mod cli {\n"
+            "pub fn cli_main() { print(7) }\n"
+            "}\n\n"
+            "fn main() { cli::cli_main() }\n",
+        )
+        self.assertEqual(rendered.count("fn main()"), 1)
+        self.assertEqual(rendered.count("cli::cli_main()"), 1)
+        self.assertFalse(any(line.startswith("use ") for line in rendered.splitlines()))
+
+    def test_compiler_main_mode_rejects_every_contract_deviation(self) -> None:
+        self.write_source("cli.ring", "pub fn cli_main() { print(7) }\n")
+        invalid_entries = {
+            "extra declaration": COMPILER_MAIN_ENTRY + "fn extra() {}\n",
+            "different import": COMPILER_MAIN_ENTRY.replace(
+                "use cli::{cli_main}", "use cli::cli_main"
+            ),
+            "private target": COMPILER_MAIN_ENTRY.replace(
+                "cli_main", "private_cli_main"
+            ),
+            "multiple main": COMPILER_MAIN_ENTRY + "fn main() {}\n",
+            "missing terminal LF": COMPILER_MAIN_ENTRY.removesuffix("\n"),
+        }
+
+        for label, entry in invalid_entries.items():
+            with self.subTest(label=label):
+                self.write_source("main.ring", entry)
+                with self.assertRaisesRegex(
+                    UnitySeedError, "compiler-main entry contract mismatch"
+                ):
+                    render_unity_source(
+                        self.source_dir,
+                        "main.ring",
+                        compiler_main=True,
+                    )
+
+    def test_compiler_main_cli_flag_writes_the_qualified_replacement(self) -> None:
+        self.write_source("main.ring", COMPILER_MAIN_ENTRY)
+        self.write_source("cli.ring", "pub fn cli_main() { print(7) }\n")
+        output = self.root / "unity" / "main.ring"
+
+        exit_code = unity_seed_main(
+            [
+                str(self.source_dir),
+                "--entry",
+                "main.ring",
+                "--output",
+                str(output),
+                "--include",
+                "cli.ring",
+                "--compiler-main",
+            ]
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(output.read_text(encoding="utf-8").endswith(
+            "fn main() { cli::cli_main() }\n"
+        ))
 
 
 if __name__ == "__main__":
