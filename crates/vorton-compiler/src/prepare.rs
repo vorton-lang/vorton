@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use crate::project::{
-    EntityId, EntityKind, EntitySite, ModuleRef, OriginRef, ProjectDiagnostic,
-    ProjectDiagnosticKind, ResolvedDeclaration, ResolvedDeclarationKind, ResolvedEffectSet,
-    ResolvedNamedType, ResolvedProject, ResolvedReference, SupertraitTargetKind,
+    EntityId, EntityKind, ModuleRef, OriginRef, ProjectDiagnostic, ProjectDiagnosticKind,
+    ResolvedDeclaration, ResolvedDeclarationKind, ResolvedEffectSet, ResolvedNamedType,
+    ResolvedProject, ResolvedReference, SupertraitTargetKind,
 };
+use crate::resolver::{entity_origin, first_stage_diagnostic};
 
 /// An owned resolved project whose declaration graph invariants have been checked.
 ///
@@ -22,51 +23,64 @@ impl PreparedProject {
 pub(crate) fn prepare_project(
     project: ResolvedProject,
 ) -> Result<PreparedProject, ProjectDiagnostic> {
-    let traits = trait_declarations(&project);
+    let traits = graph_declarations(&project, |kind| match kind {
+        ResolvedDeclarationKind::Trait { supertraits, .. } => Some(supertraits.as_slice()),
+        _ => None,
+    });
     validate_supertrait_targets(&traits)?;
     validate_declaration_graph(
-        &trait_graph(&traits),
+        &declaration_graph(&traits, collect_supertrait_edges),
         ProjectDiagnosticKind::TraitInheritanceCycle,
     )?;
 
-    let aliases = effect_alias_declarations(&project);
+    let aliases = graph_declarations(&project, |kind| match kind {
+        ResolvedDeclarationKind::EffectAlias { effects, .. } => Some(effects),
+        _ => None,
+    });
     validate_declaration_graph(
-        &effect_alias_graph(&aliases),
+        &declaration_graph(&aliases, collect_effect_alias_edges),
         ProjectDiagnosticKind::EffectAliasCycle,
     )?;
 
     Ok(PreparedProject(project))
 }
 
-struct TraitDeclaration<'a> {
+/// A trait or effect-alias declaration, with the part of it that names the
+/// declarations it depends on.
+struct GraphDeclaration<'a, T: ?Sized> {
     module: &'a ModuleRef,
     declaration: &'a ResolvedDeclaration,
     identity: &'a EntityId,
-    supertraits: &'a [ResolvedNamedType],
+    references: &'a T,
 }
 
-fn trait_declarations(project: &ResolvedProject) -> Vec<TraitDeclaration<'_>> {
-    let mut traits = Vec::new();
+/// Every declaration for which `references` returns something, ordered by
+/// module, then source position, then identity.
+fn graph_declarations<'a, T: ?Sized>(
+    project: &'a ResolvedProject,
+    references: impl Fn(&'a ResolvedDeclarationKind) -> Option<&'a T>,
+) -> Vec<GraphDeclaration<'a, T>> {
+    let mut declarations = Vec::new();
     for (module, resolved_module) in &project.modules {
         let Some(body) = &resolved_module.body else {
             continue;
         };
         for declaration in &body.declarations {
-            let ResolvedDeclarationKind::Trait { supertraits, .. } = &declaration.kind else {
+            let Some(references) = references(&declaration.kind) else {
                 continue;
             };
-            traits.push(TraitDeclaration {
+            declarations.push(GraphDeclaration {
                 module,
                 declaration,
                 identity: declaration
                     .identity
                     .as_ref()
-                    .expect("every resolved trait has an exact declaration identity"),
-                supertraits,
+                    .expect("every resolved trait and effect alias has an exact identity"),
+                references,
             });
         }
     }
-    traits.sort_by(|left, right| {
+    declarations.sort_by(|left, right| {
         left.module
             .cmp(right.module)
             .then_with(|| {
@@ -77,13 +91,15 @@ fn trait_declarations(project: &ResolvedProject) -> Vec<TraitDeclaration<'_>> {
             })
             .then_with(|| left.identity.cmp(right.identity))
     });
-    traits
+    declarations
 }
 
-fn validate_supertrait_targets(traits: &[TraitDeclaration<'_>]) -> Result<(), ProjectDiagnostic> {
+fn validate_supertrait_targets(
+    traits: &[GraphDeclaration<'_, [ResolvedNamedType]>],
+) -> Result<(), ProjectDiagnostic> {
     let mut diagnostics = Vec::new();
     for declaration in traits {
-        for supertrait in declaration.supertraits {
+        for supertrait in declaration.references {
             let diagnostic = match &supertrait.reference {
                 ResolvedReference::Exact {
                     occurrence, target, ..
@@ -120,35 +136,10 @@ fn validate_supertrait_targets(traits: &[TraitDeclaration<'_>]) -> Result<(), Pr
             }
         }
     }
-
-    if let Some((_, diagnostic)) =
-        diagnostics
-            .into_iter()
-            .min_by(|(left_module, left), (right_module, right)| {
-                left_module
-                    .cmp(right_module)
-                    .then_with(|| {
-                        left.primary
-                            .as_ref()
-                            .expect("supertrait diagnostics have a source occurrence")
-                            .span
-                            .cmp(
-                                &right
-                                    .primary
-                                    .as_ref()
-                                    .expect("supertrait diagnostics have a source occurrence")
-                                    .span,
-                            )
-                    })
-                    .then_with(|| {
-                        supertrait_diagnostic_rank(&left.kind)
-                            .cmp(&supertrait_diagnostic_rank(&right.kind))
-                    })
-            })
-    {
-        return Err(diagnostic);
+    match first_stage_diagnostic(diagnostics) {
+        Some(diagnostic) => Err(diagnostic),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn supertrait_target_kind(target: &EntityId) -> SupertraitTargetKind {
@@ -162,67 +153,29 @@ fn supertrait_target_kind(target: &EntityId) -> SupertraitTargetKind {
         EntityKind::AssociatedType => SupertraitTargetKind::AssociatedType,
         EntityKind::LanguageType => SupertraitTargetKind::LanguageType,
         EntityKind::Trait => unreachable!("valid trait targets are filtered before diagnostics"),
-        _ => unreachable!("the resolver only admits type entities in a supertrait position"),
-    }
-}
-
-fn supertrait_diagnostic_rank(kind: &ProjectDiagnosticKind) -> u8 {
-    let ProjectDiagnosticKind::InvalidSupertrait { actual } = kind else {
-        unreachable!("only invalid-supertrait diagnostics are ranked here")
-    };
-    match actual {
-        SupertraitTargetKind::Struct => 0,
-        SupertraitTargetKind::Enum => 1,
-        SupertraitTargetKind::TypeAlias => 2,
-        SupertraitTargetKind::ExternType => 3,
-        SupertraitTargetKind::TypeParameter => 4,
-        SupertraitTargetKind::SelfType => 5,
-        SupertraitTargetKind::AssociatedType => 6,
-        SupertraitTargetKind::LanguageType => 7,
-        SupertraitTargetKind::TypeDependentSelection => 8,
-    }
-}
-
-struct EffectAliasDeclaration<'a> {
-    module: &'a ModuleRef,
-    declaration: &'a ResolvedDeclaration,
-    identity: &'a EntityId,
-    effects: &'a ResolvedEffectSet,
-}
-
-fn effect_alias_declarations(project: &ResolvedProject) -> Vec<EffectAliasDeclaration<'_>> {
-    let mut aliases = Vec::new();
-    for (module, resolved_module) in &project.modules {
-        let Some(body) = &resolved_module.body else {
-            continue;
-        };
-        for declaration in &body.declarations {
-            let ResolvedDeclarationKind::EffectAlias { effects, .. } = &declaration.kind else {
-                continue;
-            };
-            aliases.push(EffectAliasDeclaration {
-                module,
-                declaration,
-                identity: declaration
-                    .identity
-                    .as_ref()
-                    .expect("every resolved effect alias has an exact declaration identity"),
-                effects,
-            });
+        EntityKind::Module
+        | EntityKind::EffectParameter
+        | EntityKind::Function
+        | EntityKind::Const
+        | EntityKind::ExternFunction
+        | EntityKind::EnumConstructor
+        | EntityKind::Parameter
+        | EntityKind::Local
+        | EntityKind::PatternBinding
+        | EntityKind::Effect
+        | EntityKind::EffectAlias
+        | EntityKind::Field
+        | EntityKind::Method
+        | EntityKind::EffectOperation
+        | EntityKind::LanguageEffect
+        | EntityKind::LanguageFunction
+        | EntityKind::InherentImpl
+        | EntityKind::TraitImpl
+        | EntityKind::Closure
+        | EntityKind::Handler => {
+            unreachable!("the resolver only admits type entities in a supertrait position")
         }
     }
-    aliases.sort_by(|left, right| {
-        left.module
-            .cmp(right.module)
-            .then_with(|| {
-                left.declaration
-                    .origin
-                    .span
-                    .cmp(&right.declaration.origin.span)
-            })
-            .then_with(|| left.identity.cmp(right.identity))
-    });
-    aliases
 }
 
 struct DeclarationGraphNode {
@@ -236,34 +189,22 @@ struct DeclarationGraphEdge {
     reference: OriginRef,
 }
 
-fn trait_graph(traits: &[TraitDeclaration<'_>]) -> Vec<DeclarationGraphNode> {
-    let indices = traits
+/// The graph whose nodes are `declarations`, with the edges `collect_edges`
+/// finds in each one's references.
+fn declaration_graph<T: ?Sized>(
+    declarations: &[GraphDeclaration<'_, T>],
+    collect_edges: impl Fn(&T, &BTreeMap<EntityId, usize>, &mut Vec<DeclarationGraphEdge>),
+) -> Vec<DeclarationGraphNode> {
+    let indices = declarations
         .iter()
         .enumerate()
         .map(|(index, declaration)| (declaration.identity.clone(), index))
         .collect::<BTreeMap<_, _>>();
-    traits
+    declarations
         .iter()
         .map(|declaration| {
-            let mut edges = declaration
-                .supertraits
-                .iter()
-                .map(|supertrait| match &supertrait.reference {
-                    ResolvedReference::Exact {
-                        occurrence, target, ..
-                    } => DeclarationGraphEdge {
-                        target: *indices
-                            .get(target)
-                            .expect("every validated supertrait is a reachable trait declaration"),
-                        reference: occurrence.clone(),
-                    },
-                    ResolvedReference::Selection { .. } => {
-                        unreachable!(
-                            "type-dependent supertraits were rejected before graph building"
-                        )
-                    }
-                })
-                .collect::<Vec<_>>();
+            let mut edges = Vec::new();
+            collect_edges(declaration.references, &indices, &mut edges);
             sort_edges(&mut edges);
             DeclarationGraphNode {
                 declaration: declaration.declaration.origin.clone(),
@@ -273,24 +214,26 @@ fn trait_graph(traits: &[TraitDeclaration<'_>]) -> Vec<DeclarationGraphNode> {
         .collect()
 }
 
-fn effect_alias_graph(aliases: &[EffectAliasDeclaration<'_>]) -> Vec<DeclarationGraphNode> {
-    let indices = aliases
-        .iter()
-        .enumerate()
-        .map(|(index, declaration)| (declaration.identity.clone(), index))
-        .collect::<BTreeMap<_, _>>();
-    aliases
-        .iter()
-        .map(|declaration| {
-            let mut edges = Vec::new();
-            collect_effect_alias_edges(declaration.effects, &indices, &mut edges);
-            sort_edges(&mut edges);
-            DeclarationGraphNode {
-                declaration: declaration.declaration.origin.clone(),
-                edges,
+fn collect_supertrait_edges(
+    supertraits: &[ResolvedNamedType],
+    indices: &BTreeMap<EntityId, usize>,
+    edges: &mut Vec<DeclarationGraphEdge>,
+) {
+    for supertrait in supertraits {
+        match &supertrait.reference {
+            ResolvedReference::Exact {
+                occurrence, target, ..
+            } => edges.push(DeclarationGraphEdge {
+                target: *indices
+                    .get(target)
+                    .expect("every validated supertrait is a reachable trait declaration"),
+                reference: occurrence.clone(),
+            }),
+            ResolvedReference::Selection { .. } => {
+                unreachable!("type-dependent supertraits were rejected before graph building")
             }
-        })
-        .collect()
+        }
+    }
 }
 
 fn collect_effect_alias_edges(
@@ -424,11 +367,4 @@ fn validate_declaration_graph(
         primary: Some(cycle.edges[0].clone()),
         related,
     })
-}
-
-fn entity_origin(entity: &EntityId) -> Option<OriginRef> {
-    match &entity.site {
-        EntitySite::Source(origin) => Some(origin.clone()),
-        EntitySite::Language | EntitySite::Module(_) => None,
-    }
 }

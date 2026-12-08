@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use crate::ast::*;
 use crate::project::*;
@@ -7,35 +8,310 @@ const LANGUAGE_TYPES: &[&str] = &[
     "Int", "Float", "Str", "Bool", "Unit", "Never", "List", "Map", "Set", "Range", "Ptr",
 ];
 const LANGUAGE_FUNCTIONS: &[&str] = &["print", "assert", "panic", "replace", "swap"];
-const CORE_ENUMS: &[&str] = &["Option", "Ordering"];
-const CORE_TRAITS: &[&str] = &[
-    "PartialEq",
-    "Eq",
-    "PartialOrd",
-    "Ord",
-    "Drop",
-    "Clone",
-    "Copy",
-    "Display",
-    "Debug",
-    "Hash",
-    "Iterator",
-    "Iterable",
-];
 const LANGUAGE_EFFECTS: &[&str] = &["console", "fs", "process", "fail", "unsafe"];
 
-#[derive(Clone, Copy)]
-enum ExpectedCoreVariant {
-    Unit,
-    Positional(usize),
+/// The declarations the official core root must provide. Indexing finds them
+/// and checks what their declarations show, validation checks what only
+/// their resolved forms show, and their names are reserved like the
+/// language's own types.
+const CORE_PROFILE: &[CoreRoleProfile] = &[
+    CoreRoleProfile {
+        name: "Option",
+        parameters: 1,
+        shape: CoreRoleShape::Enum(&[
+            ("Some", CoreVariant::Parameter),
+            ("None", CoreVariant::Unit),
+        ]),
+    },
+    CoreRoleProfile {
+        name: "Ordering",
+        parameters: 0,
+        shape: CoreRoleShape::Enum(&[
+            ("Less", CoreVariant::Unit),
+            ("Equal", CoreVariant::Unit),
+            ("Greater", CoreVariant::Unit),
+        ]),
+    },
+    CoreRoleProfile {
+        name: "PartialEq",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[CoreMember::Method {
+                name: "eq",
+                parameters: &[BorrowKind::Shared, BorrowKind::Shared],
+                effect: CoreMethodEffect::ClosedEmpty,
+                result: CoreType::Language("Bool"),
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Eq",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &["PartialEq"],
+            members: &[],
+        },
+    },
+    CoreRoleProfile {
+        name: "PartialOrd",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &["PartialEq"],
+            members: &[CoreMember::Method {
+                name: "partial_cmp",
+                parameters: &[BorrowKind::Shared, BorrowKind::Shared],
+                effect: CoreMethodEffect::ClosedEmpty,
+                result: CoreType::Applied {
+                    role: "Option",
+                    argument: &CoreType::Role("Ordering"),
+                },
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Ord",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &["Eq", "PartialOrd"],
+            members: &[CoreMember::Method {
+                name: "cmp",
+                parameters: &[BorrowKind::Shared, BorrowKind::Shared],
+                effect: CoreMethodEffect::ClosedEmpty,
+                result: CoreType::Role("Ordering"),
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Drop",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[CoreMember::Method {
+                name: "drop",
+                parameters: &[BorrowKind::Mutable],
+                effect: CoreMethodEffect::Inferred,
+                result: CoreType::Language("Unit"),
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Clone",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[CoreMember::Method {
+                name: "clone",
+                parameters: &[BorrowKind::Shared],
+                effect: CoreMethodEffect::Inferred,
+                result: CoreType::SelfType,
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Copy",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &["Clone"],
+            members: &[],
+        },
+    },
+    CoreRoleProfile {
+        name: "Display",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[CoreMember::Method {
+                name: "to_str",
+                parameters: &[BorrowKind::Shared],
+                effect: CoreMethodEffect::Inferred,
+                result: CoreType::Language("Str"),
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Debug",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[CoreMember::Method {
+                name: "debug",
+                parameters: &[BorrowKind::Shared],
+                effect: CoreMethodEffect::Inferred,
+                result: CoreType::Language("Str"),
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Hash",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[CoreMember::Method {
+                name: "hash",
+                parameters: &[BorrowKind::Shared],
+                effect: CoreMethodEffect::Inferred,
+                result: CoreType::Language("Int"),
+            }],
+        },
+    },
+    CoreRoleProfile {
+        name: "Iterator",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[
+                CoreMember::AssociatedType {
+                    name: "Item",
+                    bound: None,
+                },
+                CoreMember::Method {
+                    name: "next",
+                    parameters: &[BorrowKind::Mutable],
+                    effect: CoreMethodEffect::Inferred,
+                    result: CoreType::Applied {
+                        role: "Option",
+                        argument: &CoreType::Projection("Item"),
+                    },
+                },
+            ],
+        },
+    },
+    CoreRoleProfile {
+        name: "Iterable",
+        parameters: 0,
+        shape: CoreRoleShape::Trait {
+            supertraits: &[],
+            members: &[
+                CoreMember::AssociatedType {
+                    name: "Item",
+                    bound: None,
+                },
+                CoreMember::AssociatedType {
+                    name: "Iter",
+                    bound: Some(CoreBound {
+                        role: "Iterator",
+                        member: "Item",
+                        value: CoreType::Projection("Item"),
+                    }),
+                },
+                CoreMember::Method {
+                    name: "iter",
+                    parameters: &[BorrowKind::Shared],
+                    effect: CoreMethodEffect::Inferred,
+                    result: CoreType::Projection("Iter"),
+                },
+            ],
+        },
+    },
+];
+
+/// One declaration of the core profile.
+struct CoreRoleProfile {
+    name: &'static str,
+    /// How many type parameters it has; none may have bounds.
+    parameters: usize,
+    shape: CoreRoleShape,
 }
+
+enum CoreRoleShape {
+    /// A public enum with exactly these variants, in this order.
+    Enum(&'static [(&'static str, CoreVariant)]),
+    /// A public trait with exactly these supertraits, which are other roles,
+    /// and exactly these members, in any order.
+    Trait {
+        supertraits: &'static [&'static str],
+        members: &'static [CoreMember],
+    },
+}
+
+#[derive(Clone, Copy)]
+enum CoreVariant {
+    Unit,
+    /// One positional field of the enum's type parameter.
+    Parameter,
+}
+
+enum CoreMember {
+    /// A method without generic parameters. Every parameter is `Self`,
+    /// borrowed as `parameters` says, and the first is the receiver.
+    Method {
+        name: &'static str,
+        parameters: &'static [BorrowKind],
+        effect: CoreMethodEffect,
+        result: CoreType,
+    },
+    /// An associated type without a default, with `bound` as its only bound
+    /// or with no bounds.
+    AssociatedType {
+        name: &'static str,
+        bound: Option<CoreBound>,
+    },
+}
+
+impl CoreMember {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Method { name, .. } | Self::AssociatedType { name, .. } => name,
+        }
+    }
+
+    fn kind(&self) -> EntityKind {
+        match self {
+            Self::Method { .. } => EntityKind::Method,
+            Self::AssociatedType { .. } => EntityKind::AssociatedType,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CoreMethodEffect {
+    /// An explicit empty effect set.
+    ClosedEmpty,
+    /// No effect annotation.
+    Inferred,
+}
+
+/// A type in a core role's declaration, as written there.
+#[derive(Clone, Copy)]
+enum CoreType {
+    /// A language type, by name.
+    Language(&'static str),
+    /// Another role's declaration, without arguments.
+    Role(&'static str),
+    SelfType,
+    /// `Self::Name`, for one of the role's own associated types.
+    Projection(&'static str),
+    /// A role's declaration applied to one type argument.
+    Applied {
+        role: &'static str,
+        argument: &'static CoreType,
+    },
+}
+
+/// The bound `Role<Member = Value>`.
+struct CoreBound {
+    role: &'static str,
+    member: &'static str,
+    value: CoreType,
+}
+
+/// The entities indexing found for one core role.
+struct CoreRoleEntities {
+    declaration: EntityId,
+    /// Its variants or members, by name.
+    members: BTreeMap<&'static str, EntityId>,
+}
+
+type CoreEntities = BTreeMap<&'static str, CoreRoleEntities>;
 
 pub(crate) fn resolve_project(
     sources: &ProjectSources,
 ) -> Result<ResolvedProject, ProjectDiagnostic> {
     let reachable_libraries = validate_library_graph(sources)?;
-    let parsed = parse_reachable_sources(sources, &reachable_libraries)?;
-    let modules = build_module_graph(sources, &reachable_libraries, &parsed)?;
+    let inventory = module_inventory(sources, &reachable_libraries);
+    let parsed = parse_reachable_sources(sources, &reachable_libraries, &inventory)?;
+    let modules = build_module_graph(&inventory, parsed)?;
     let dependencies = reachable_libraries
         .iter()
         .map(|library| {
@@ -246,7 +522,6 @@ fn canonicalize_library_cycle(cycle: Vec<LibraryId>) -> Vec<LibraryId> {
     canonical
 }
 
-#[derive(Clone)]
 struct ParsedSource {
     origin: SourceRef,
     program: Program,
@@ -255,8 +530,8 @@ struct ParsedSource {
 fn parse_reachable_sources(
     sources: &ProjectSources,
     reachable_libraries: &BTreeSet<LibraryId>,
+    inventory: &BTreeMap<ModuleRef, bool>,
 ) -> Result<BTreeMap<ModuleRef, ParsedSource>, ProjectDiagnostic> {
-    let inventory = inventory_modules(sources, reachable_libraries);
     let file_sources = sources
         .libraries
         .iter()
@@ -271,6 +546,10 @@ fn parse_reachable_sources(
     let mut attempted = BTreeSet::new();
     let mut parsed = BTreeMap::new();
     let mut failures = BTreeMap::<ModuleRef, ProjectDiagnostic>::new();
+    // Every module known so far, and every use declaration of the parsed
+    // sources, which can make more file modules reachable.
+    let mut known_modules = inventory.keys().cloned().collect::<BTreeSet<_>>();
+    let mut uses = Vec::new();
     let mut pending = reachable_libraries
         .iter()
         .copied()
@@ -301,6 +580,13 @@ fn parse_reachable_sources(
             };
             match crate::parse_source(source) {
                 Ok(program) => {
+                    collect_discovery_items(
+                        &module,
+                        &program.uses,
+                        &program.items,
+                        &mut known_modules,
+                        &mut uses,
+                    );
                     parsed.insert(module, ParsedSource { origin, program });
                 }
                 Err(diagnostic) => {
@@ -320,7 +606,6 @@ fn parse_reachable_sources(
             }
         }
 
-        let (known_modules, uses) = discovery_snapshot(&inventory, &parsed);
         let (aliases, visited) = discover_module_aliases(&known_modules, &uses);
         let mut newly_reachable = visited;
         for (module, use_declaration) in &uses {
@@ -345,13 +630,16 @@ fn parse_reachable_sources(
     Ok(parsed)
 }
 
-fn inventory_modules(
+/// Every module the file paths of the reachable libraries name: each
+/// library's root and every prefix of every file module path, mapped to
+/// whether a file is exactly that module's body.
+fn module_inventory(
     sources: &ProjectSources,
     reachable_libraries: &BTreeSet<LibraryId>,
-) -> BTreeSet<ModuleRef> {
-    let mut modules = BTreeSet::new();
+) -> BTreeMap<ModuleRef, bool> {
+    let mut modules = BTreeMap::new();
     for library in reachable_libraries {
-        modules.insert(ModuleRef::root(*library));
+        modules.insert(ModuleRef::root(*library), false);
         for path in sources
             .libraries
             .get(library)
@@ -360,32 +648,15 @@ fn inventory_modules(
             .keys()
         {
             for length in 1..=path.segments().len() {
-                modules.insert(ModuleRef::Source {
+                let module = ModuleRef::Source {
                     library: *library,
                     path: path.segments()[..length].to_vec(),
-                });
+                };
+                *modules.entry(module).or_default() |= length == path.segments().len();
             }
         }
     }
     modules
-}
-
-fn discovery_snapshot(
-    inventory: &BTreeSet<ModuleRef>,
-    parsed: &BTreeMap<ModuleRef, ParsedSource>,
-) -> (BTreeSet<ModuleRef>, Vec<(ModuleRef, UseDeclaration)>) {
-    let mut modules = inventory.clone();
-    let mut uses = Vec::new();
-    for (module, source) in parsed {
-        collect_discovery_items(
-            module,
-            &source.program.uses,
-            &source.program.items,
-            &mut modules,
-            &mut uses,
-        );
-    }
-    (modules, uses)
 }
 
 fn collect_discovery_items(
@@ -530,32 +801,63 @@ fn module_path_start(
     modules: &BTreeSet<ModuleRef>,
     aliases: &ModuleAliases,
 ) -> Option<(BTreeSet<ModuleRef>, usize)> {
-    let first = path.segments.first()?;
-    match first {
-        PathSegment::Super(_) => {
-            let mut base = current.clone();
-            let mut index = 0;
-            while matches!(path.segments.get(index), Some(PathSegment::Super(_))) {
-                base = base.parent()?;
-                index += 1;
-            }
-            Some((BTreeSet::from([base]), index))
-        }
-        PathSegment::Identifier(identifier)
-            if path.segments.len() > 1 && identifier.text == "root" =>
-        {
-            Some((BTreeSet::from([ModuleRef::root(current.library())]), 1))
-        }
-        PathSegment::Identifier(identifier)
-            if path.segments.len() > 1 && identifier.text == "self" =>
-        {
-            Some((BTreeSet::from([current.clone()]), 1))
-        }
-        PathSegment::Identifier(identifier) => {
+    match path_start(current, path)? {
+        PathStart::Module { module, index } => Some((BTreeSet::from([module]), index)),
+        PathStart::EscapesRoot => None,
+        PathStart::Name(identifier) => {
             let candidates = module_children_named(current, &identifier.text, modules, aliases);
             (!candidates.is_empty()).then_some((candidates, 1))
         }
     }
+}
+
+/// How a path starts.
+enum PathStart<'a> {
+    /// Its leading `super`, `root` or `self` segments name `module`, and its
+    /// remaining segments start at `index`.
+    Module { module: ModuleRef, index: usize },
+    /// Its leading `super` segments go above the library root.
+    EscapesRoot,
+    /// It starts with an ordinary name.
+    Name(&'a Identifier),
+}
+
+/// How `path`, written in `current`, starts; `None` if it has no segments.
+fn path_start<'a>(current: &ModuleRef, path: &'a Path) -> Option<PathStart<'a>> {
+    let qualified = path.segments.len() > 1;
+    Some(match path.segments.first()? {
+        PathSegment::Super(_) => {
+            let mut module = current.clone();
+            let mut index = 0;
+            while matches!(path.segments.get(index), Some(PathSegment::Super(_))) {
+                let Some(parent) = module.parent() else {
+                    return Some(PathStart::EscapesRoot);
+                };
+                module = parent;
+                index += 1;
+            }
+            PathStart::Module { module, index }
+        }
+        PathSegment::Identifier(identifier) if qualified && identifier.text == "root" => {
+            PathStart::Module {
+                module: ModuleRef::root(current.library()),
+                index: 1,
+            }
+        }
+        PathSegment::Identifier(identifier) if qualified && identifier.text == "self" => {
+            PathStart::Module {
+                module: current.clone(),
+                index: 1,
+            }
+        }
+        PathSegment::Identifier(identifier) => PathStart::Name(identifier),
+    })
+}
+
+/// Whether something `public` or not, owned by module `owner`, can be named
+/// from module `requester`.
+fn is_visible(public: bool, owner: &ModuleRef, requester: &ModuleRef) -> bool {
+    public || requester.is_descendant_of(owner)
 }
 
 fn module_children_named(
@@ -582,7 +884,6 @@ fn path_terminal_name(path: &Path) -> Option<String> {
     }
 }
 
-#[derive(Clone)]
 struct ModuleBodyAst {
     origin: SourceRef,
     span: Span,
@@ -599,78 +900,47 @@ struct ModuleInfo {
 }
 
 fn build_module_graph(
-    sources: &ProjectSources,
-    reachable_libraries: &BTreeSet<LibraryId>,
-    parsed: &BTreeMap<ModuleRef, ParsedSource>,
+    inventory: &BTreeMap<ModuleRef, bool>,
+    parsed: BTreeMap<ModuleRef, ParsedSource>,
 ) -> Result<BTreeMap<ModuleRef, ModuleInfo>, ProjectDiagnostic> {
-    let mut modules = BTreeMap::new();
-    for library in reachable_libraries {
-        modules.insert(
-            ModuleRef::root(*library),
-            ModuleInfo {
-                body: None,
-                file_body_present: false,
-                declared_at: None,
-                public: true,
-            },
-        );
-        for path in sources
-            .libraries
-            .get(library)
-            .expect("reachable library exists")
-            .modules
-            .keys()
-        {
-            for length in 1..=path.segments().len() {
-                let module = ModuleRef::Source {
-                    library: *library,
-                    path: path.segments()[..length].to_vec(),
-                };
-                let exact = length == path.segments().len();
-                modules
-                    .entry(module)
-                    .and_modify(|info| info.file_body_present |= exact)
-                    .or_insert(ModuleInfo {
-                        body: None,
-                        file_body_present: exact,
-                        declared_at: None,
-                        public: true,
-                    });
-            }
-        }
-    }
-
-    for (module, parsed_source) in parsed {
-        let body = ModuleBodyAst {
-            origin: parsed_source.origin.clone(),
-            span: parsed_source.program.span,
-            requires: parsed_source
-                .program
-                .requires
-                .as_ref()
-                .map(|requires| requires.effects.clone()),
-            uses: parsed_source.program.uses.clone(),
-            declarations: parsed_source.program.items.clone(),
-        };
-        modules
-            .entry(module.clone())
-            .or_insert(ModuleInfo {
-                body: None,
-                file_body_present: !module.is_root(),
-                declared_at: None,
-                public: true,
-            })
-            .body = Some(body);
-    }
-
+    let mut modules = inventory
+        .iter()
+        .map(|(module, file_body_present)| {
+            (
+                module.clone(),
+                ModuleInfo {
+                    body: None,
+                    file_body_present: *file_body_present,
+                    declared_at: None,
+                    public: true,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut diagnostics = Vec::new();
-    for (module, parsed_source) in parsed {
+    for (module, ParsedSource { origin, program }) in parsed {
+        let Program {
+            span,
+            requires,
+            uses,
+            mut items,
+        } = program;
         diagnostics.extend(register_inline_modules(
-            module,
-            &parsed_source.origin,
-            &parsed_source.program.items,
+            &module,
+            &origin,
+            &mut items,
             &mut modules,
         ));
+        modules
+            .get_mut(&module)
+            .expect("every parsed module is in the inventory")
+            .body = Some(ModuleBodyAst {
+            origin,
+            span,
+            requires: requires.map(|requires| requires.effects),
+            uses,
+            declarations: items,
+        });
     }
     if let Some(diagnostic) = first_stage_diagnostic(diagnostics) {
         return Err(diagnostic);
@@ -678,19 +948,26 @@ fn build_module_graph(
     Ok(modules)
 }
 
+/// Registers the modules `items` declares inline in `parent`, and moves
+/// each one's body out of `items` into its module.
 fn register_inline_modules(
     parent: &ModuleRef,
     source: &SourceRef,
-    items: &[Declaration],
+    items: &mut [Declaration],
     modules: &mut BTreeMap<ModuleRef, ModuleInfo>,
 ) -> Vec<(ModuleRef, ProjectDiagnostic)> {
     let mut diagnostics = Vec::new();
     for declaration in items {
-        let DeclarationKind::Module(declared) = &declaration.kind else {
+        let DeclarationKind::Module(declared) = &mut declaration.kind else {
             continue;
         };
         let name = &declared.item.name;
         let module = parent.child(&name.text);
+        let origin = OriginRef {
+            library: parent.library(),
+            source: source.clone(),
+            span: name.span,
+        };
         if is_reserved_module_segment(&name.text) {
             diagnostics.push((
                 module,
@@ -698,21 +975,12 @@ fn register_inline_modules(
                     kind: ProjectDiagnosticKind::InvalidModuleName {
                         name: name.text.clone(),
                     },
-                    primary: Some(OriginRef {
-                        library: parent.library(),
-                        source: source.clone(),
-                        span: name.span,
-                    }),
+                    primary: Some(origin),
                     related: Vec::new(),
                 },
             ));
             continue;
         }
-        let origin = OriginRef {
-            library: parent.library(),
-            source: source.clone(),
-            span: name.span,
-        };
         let entry = modules.entry(module.clone()).or_insert(ModuleInfo {
             body: None,
             file_body_present: false,
@@ -735,19 +1003,23 @@ fn register_inline_modules(
         }
         entry.declared_at = Some(origin);
         entry.public = declared.visibility.is_some();
-        entry.body = Some(ModuleBodyAst {
-            origin: source.clone(),
-            span: declaration.span,
-            requires: declared.item.requires.clone(),
-            uses: declared.item.uses.clone(),
-            declarations: declared.item.items.clone(),
-        });
+        let mut declarations = std::mem::take(&mut declared.item.items);
         diagnostics.extend(register_inline_modules(
             &module,
             source,
-            &declared.item.items,
+            &mut declarations,
             modules,
         ));
+        modules
+            .get_mut(&module)
+            .expect("the inline module was registered above")
+            .body = Some(ModuleBodyAst {
+            origin: source.clone(),
+            span: declaration.span,
+            requires: declared.item.requires.take(),
+            uses: std::mem::take(&mut declared.item.uses),
+            declarations,
+        });
     }
     diagnostics
 }
@@ -784,11 +1056,14 @@ struct ResolverState {
     /// is looked up without going through every entity.
     language_names: BTreeMap<String, Vec<EntityId>>,
     core_bindings: BTreeMap<String, EntityId>,
-    core_roles: Option<CoreRoles>,
+    core_entities: CoreEntities,
     closed_member_owners: BTreeSet<EntityId>,
-    own_bindings: BTreeMap<ModuleRef, BindingTable>,
     bindings: BTreeMap<ModuleRef, BindingTable>,
     imports: Vec<ImportDirective>,
+    /// The range of `imports` that holds each module's directives.
+    module_imports: BTreeMap<ModuleRef, Range<usize>>,
+    /// One skeleton per declaration of each module body, in source order.
+    skeletons: BTreeMap<ModuleRef, Vec<DeclarationSkeleton>>,
 }
 
 impl ResolverState {
@@ -806,11 +1081,12 @@ impl ResolverState {
             entities: BTreeMap::new(),
             language_names: BTreeMap::new(),
             core_bindings: BTreeMap::new(),
-            core_roles: None,
+            core_entities: CoreEntities::new(),
             closed_member_owners: BTreeSet::new(),
-            own_bindings: BTreeMap::new(),
             bindings: BTreeMap::new(),
             imports: Vec::new(),
+            module_imports: BTreeMap::new(),
+            skeletons: BTreeMap::new(),
         }
     }
 
@@ -818,21 +1094,24 @@ impl ResolverState {
         self.index_intrinsic_entities();
         self.index_modules();
         let mut diagnostics = Vec::new();
-        let bodies = self
-            .modules
-            .iter()
-            .filter_map(|(module, info)| info.body.clone().map(|body| (module.clone(), body)))
-            .collect::<Vec<_>>();
-        for (module, body) in bodies {
+        let modules = std::mem::take(&mut self.modules);
+        for (module, info) in &modules {
+            let Some(body) = &info.body else {
+                continue;
+            };
             diagnostics.extend(
-                self.index_declarations(&module, &body)
+                self.index_declarations(module, body)
                     .into_iter()
                     .map(|diagnostic| (module.clone(), diagnostic)),
             );
+            let start = self.imports.len();
             self.imports
-                .extend(flatten_imports(&module, &body.origin, &body.uses));
+                .extend(flatten_imports(module, &body.origin, &body.uses));
+            self.module_imports
+                .insert(module.clone(), start..self.imports.len());
         }
-        for (module, table) in &self.own_bindings {
+        self.modules = modules;
+        for (module, table) in &self.bindings {
             if let Some(diagnostic) = first_binding_diagnostic(self.core, module, table) {
                 diagnostics.push((module.clone(), diagnostic));
             }
@@ -840,10 +1119,12 @@ impl ResolverState {
         if let Some(diagnostic) = first_stage_diagnostic(diagnostics) {
             return Err(diagnostic);
         }
-        let core_roles = self.index_core_roles()?;
-        self.core_bindings = core_role_bindings(&core_roles);
-        self.core_roles = Some(core_roles);
-        self.bindings = self.own_bindings.clone();
+        self.core_entities = self.index_core_roles()?;
+        self.core_bindings = self
+            .core_entities
+            .iter()
+            .map(|(name, role)| ((*name).to_owned(), role.declaration.clone()))
+            .collect();
         Ok(())
     }
 
@@ -866,59 +1147,50 @@ impl ResolverState {
         );
     }
 
-    fn index_core_roles(&self) -> Result<CoreRoles, ProjectDiagnostic> {
-        let (option_declaration, option_id) =
-            self.require_core_declaration("Option", EntityKind::Enum, 1)?;
-        let option_variants = self.require_core_enum_variants(
-            "Option",
-            option_declaration,
-            &option_id,
-            &[
-                ("Some", ExpectedCoreVariant::Positional(1)),
-                ("None", ExpectedCoreVariant::Unit),
-            ],
-        )?;
-        let option = CoreOptionRole {
-            declaration: option_id,
-            some: option_variants[0].clone(),
-            none: option_variants[1].clone(),
-        };
-
-        let (ordering_declaration, ordering_id) =
-            self.require_core_declaration("Ordering", EntityKind::Enum, 0)?;
-        let ordering_variants = self.require_core_enum_variants(
-            "Ordering",
-            ordering_declaration,
-            &ordering_id,
-            &[
-                ("Less", ExpectedCoreVariant::Unit),
-                ("Equal", ExpectedCoreVariant::Unit),
-                ("Greater", ExpectedCoreVariant::Unit),
-            ],
-        )?;
-        let ordering = CoreOrderingRole {
-            declaration: ordering_id,
-            less: ordering_variants[0].clone(),
-            equal: ordering_variants[1].clone(),
-            greater: ordering_variants[2].clone(),
-        };
-
-        Ok(CoreRoles {
-            option,
-            ordering,
-            partial_eq: self.require_core_method_trait("PartialEq", "eq")?,
-            eq: self.require_core_empty_trait("Eq")?,
-            partial_ord: self.require_core_method_trait("PartialOrd", "partial_cmp")?,
-            ord: self.require_core_method_trait("Ord", "cmp")?,
-            drop: self.require_core_method_trait("Drop", "drop")?,
-            clone: self.require_core_method_trait("Clone", "clone")?,
-            copy: self.require_core_empty_trait("Copy")?,
-            display: self.require_core_method_trait("Display", "to_str")?,
-            debug: self.require_core_method_trait("Debug", "debug")?,
-            hash: self.require_core_method_trait("Hash", "hash")?,
-            iterator: self.require_core_iterator()?,
-            iterable: self.require_core_iterable()?,
-        })
+    /// Finds every core role in the core root and checks what its declaration
+    /// shows before resolution, in profile order.
+    fn index_core_roles(&self) -> Result<CoreEntities, ProjectDiagnostic> {
+        let mut roles = CoreEntities::new();
+        for profile in CORE_PROFILE {
+            let role = match &profile.shape {
+                CoreRoleShape::Enum(variants) => {
+                    let (declaration, identity) = self.require_core_declaration(
+                        profile.name,
+                        EntityKind::Enum,
+                        profile.parameters,
+                    )?;
+                    let members = self.require_core_enum_variants(
+                        profile.name,
+                        declaration,
+                        &identity,
+                        variants,
+                    )?;
+                    CoreRoleEntities {
+                        declaration: identity,
+                        members,
+                    }
+                }
+                CoreRoleShape::Trait { members, .. } => {
+                    let (declaration, identity) = self.require_core_declaration(
+                        profile.name,
+                        EntityKind::Trait,
+                        profile.parameters,
+                    )?;
+                    let members = self.require_core_trait_members(
+                        profile.name,
+                        declaration,
+                        &identity,
+                        members,
+                    )?;
+                    CoreRoleEntities {
+                        declaration: identity,
+                        members,
+                    }
+                }
+            };
+            roles.insert(profile.name, role);
+        }
+        Ok(roles)
     }
 
     fn require_core_declaration<'a>(
@@ -933,11 +1205,15 @@ impl ResolverState {
             .get(&root)
             .and_then(|module| module.body.as_ref())
             .expect("the reachable core root was parsed before declaration indexing");
-        let candidate = body.declarations.iter().find_map(|declaration| {
-            let (identity, _) = declaration_entity(&root, &body.origin, declaration)?;
-            (identity.namespace == Namespace::Type && identity.name == role)
-                .then_some((declaration, identity))
-        });
+        let candidate = body
+            .declarations
+            .iter()
+            .zip(&self.skeletons[&root])
+            .find_map(|(declaration, skeleton)| {
+                let identity = skeleton.identity.as_ref()?;
+                (identity.namespace == Namespace::Type && identity.name == role)
+                    .then(|| (declaration, identity.clone()))
+            });
         let Some((declaration, identity)) = candidate else {
             return Err(input_diagnostic(ProjectDiagnosticKind::MissingCoreRole {
                 core: self.core,
@@ -1003,8 +1279,8 @@ impl ResolverState {
         role: &str,
         declaration: &Declaration,
         identity: &EntityId,
-        expected: &[(&str, ExpectedCoreVariant)],
-    ) -> Result<Vec<EntityId>, ProjectDiagnostic> {
+        expected: &[(&'static str, CoreVariant)],
+    ) -> Result<BTreeMap<&'static str, EntityId>, ProjectDiagnostic> {
         let DeclarationKind::Enum(declared) = &declaration.kind else {
             unreachable!("the core enum declaration kind was checked")
         };
@@ -1024,14 +1300,13 @@ impl ResolverState {
                 identity,
             ));
         }
-        let mut variants = Vec::new();
+        let mut variants = BTreeMap::new();
         for (variant, (name, shape)) in declared.item.variants.iter().zip(expected) {
-            let valid_shape = match (&variant.fields, shape) {
-                (VariantFields::Unit, ExpectedCoreVariant::Unit) => true,
-                (VariantFields::Positional(fields), ExpectedCoreVariant::Positional(count)) => {
-                    fields.len() == *count
+            let valid_shape = match shape {
+                CoreVariant::Unit => matches!(variant.fields, VariantFields::Unit),
+                CoreVariant::Parameter => {
+                    matches!(&variant.fields, VariantFields::Positional(fields) if fields.len() == 1)
                 }
-                _ => false,
             };
             let member =
                 self.require_core_member(role, identity, name, EntityKind::EnumConstructor)?;
@@ -1044,73 +1319,9 @@ impl ResolverState {
                     &member,
                 ));
             }
-            variants.push(member);
+            variants.insert(*name, member);
         }
         Ok(variants)
-    }
-
-    fn require_core_method_trait(
-        &self,
-        role: &str,
-        method: &str,
-    ) -> Result<CoreMethodRole, ProjectDiagnostic> {
-        let (declaration, identity) = self.require_core_declaration(role, EntityKind::Trait, 0)?;
-        let members = self.require_core_trait_members(
-            role,
-            declaration,
-            &identity,
-            &[(method, EntityKind::Method)],
-        )?;
-        Ok(CoreMethodRole {
-            declaration: identity,
-            method: members[0].clone(),
-        })
-    }
-
-    fn require_core_empty_trait(&self, role: &str) -> Result<EntityId, ProjectDiagnostic> {
-        let (declaration, identity) = self.require_core_declaration(role, EntityKind::Trait, 0)?;
-        self.require_core_trait_members(role, declaration, &identity, &[])?;
-        Ok(identity)
-    }
-
-    fn require_core_iterator(&self) -> Result<CoreIteratorRole, ProjectDiagnostic> {
-        let role = "Iterator";
-        let (declaration, identity) = self.require_core_declaration(role, EntityKind::Trait, 0)?;
-        let members = self.require_core_trait_members(
-            role,
-            declaration,
-            &identity,
-            &[
-                ("Item", EntityKind::AssociatedType),
-                ("next", EntityKind::Method),
-            ],
-        )?;
-        Ok(CoreIteratorRole {
-            declaration: identity,
-            item: members[0].clone(),
-            next: members[1].clone(),
-        })
-    }
-
-    fn require_core_iterable(&self) -> Result<CoreIterableRole, ProjectDiagnostic> {
-        let role = "Iterable";
-        let (declaration, identity) = self.require_core_declaration(role, EntityKind::Trait, 0)?;
-        let members = self.require_core_trait_members(
-            role,
-            declaration,
-            &identity,
-            &[
-                ("Item", EntityKind::AssociatedType),
-                ("Iter", EntityKind::AssociatedType),
-                ("iter", EntityKind::Method),
-            ],
-        )?;
-        Ok(CoreIterableRole {
-            declaration: identity,
-            item: members[0].clone(),
-            iter_type: members[1].clone(),
-            iter: members[2].clone(),
-        })
     }
 
     fn require_core_trait_members(
@@ -1118,8 +1329,8 @@ impl ResolverState {
         role: &str,
         declaration: &Declaration,
         identity: &EntityId,
-        expected: &[(&str, EntityKind)],
-    ) -> Result<Vec<EntityId>, ProjectDiagnostic> {
+        expected: &[CoreMember],
+    ) -> Result<BTreeMap<&'static str, EntityId>, ProjectDiagnostic> {
         let DeclarationKind::Trait(declared) = &declaration.kind else {
             unreachable!("the core trait declaration kind was checked")
         };
@@ -1127,12 +1338,9 @@ impl ResolverState {
             .item
             .members
             .iter()
-            .map(|member| match &member.kind {
-                TraitMemberKind::Method(method) => method.name.text.as_str(),
-                TraitMemberKind::AssociatedType(associated) => associated.name.text.as_str(),
-            })
+            .map(|member| trait_member_name(member).0.text.as_str())
             .collect::<Vec<_>>();
-        let mut expected_names = expected.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        let mut expected_names = expected.iter().map(CoreMember::name).collect::<Vec<_>>();
         actual_names.sort_unstable();
         expected_names.sort_unstable();
         if actual_names != expected_names {
@@ -1144,20 +1352,14 @@ impl ResolverState {
                 identity,
             ));
         }
-        let mut members = Vec::new();
-        for (name, kind) in expected {
-            let actual_kind = declared.item.members.iter().find_map(|member| {
-                let (member_name, member_kind) = match &member.kind {
-                    TraitMemberKind::Method(method) => {
-                        (method.name.text.as_str(), EntityKind::Method)
-                    }
-                    TraitMemberKind::AssociatedType(associated) => {
-                        (associated.name.text.as_str(), EntityKind::AssociatedType)
-                    }
-                };
-                (member_name == *name).then_some(member_kind)
+        let mut members = BTreeMap::new();
+        for member in expected {
+            let (name, kind) = (member.name(), member.kind());
+            let actual_kind = declared.item.members.iter().find_map(|actual| {
+                let (actual_name, _, actual_kind) = trait_member_name(actual);
+                (actual_name.text == name).then_some(actual_kind)
             });
-            if actual_kind != Some(*kind) {
+            if actual_kind != Some(kind) {
                 return Err(core_role_diagnostic(
                     self.core,
                     role,
@@ -1166,7 +1368,7 @@ impl ResolverState {
                     identity,
                 ));
             }
-            members.push(self.require_core_member(role, identity, name, *kind)?);
+            members.insert(name, self.require_core_member(role, identity, name, kind)?);
         }
         Ok(members)
     }
@@ -1245,7 +1447,7 @@ impl ResolverState {
 
     fn index_modules(&mut self) {
         for (module, info) in &self.modules {
-            self.own_bindings.entry(module.clone()).or_default();
+            self.bindings.entry(module.clone()).or_default();
             let id = module_id(module);
             self.entities.insert(
                 id.clone(),
@@ -1267,7 +1469,7 @@ impl ResolverState {
                 .expect("non-root module has a name")
                 .clone();
             add_delivery(
-                self.own_bindings.entry(parent.clone()).or_default(),
+                self.bindings.entry(parent.clone()).or_default(),
                 Delivery {
                     target: id,
                     public: info.public,
@@ -1282,7 +1484,7 @@ impl ResolverState {
         for (owner, dependencies) in &self.dependencies {
             let root = ModuleRef::root(*owner);
             let table = self
-                .own_bindings
+                .bindings
                 .get_mut(&root)
                 .expect("every reachable library has a root module");
             for (alias, target) in dependencies {
@@ -1307,248 +1509,141 @@ impl ResolverState {
         body: &ModuleBodyAst,
     ) -> Vec<ProjectDiagnostic> {
         let mut diagnostics = Vec::new();
+        let mut skeletons = Vec::new();
         for declaration in &body.declarations {
-            let Some((id, public)) = declaration_entity(module, &body.origin, declaration) else {
-                diagnostics.extend(self.index_impl_members(module, &body.origin, declaration));
-                continue;
-            };
-            if id.kind == EntityKind::Module {
-                continue;
+            let skeleton = declaration_skeleton(module, &body.origin, declaration);
+            match &skeleton.identity {
+                None => diagnostics.extend(self.index_impl_members(declaration, &skeleton)),
+                Some(id) if id.kind == EntityKind::Module => {}
+                Some(id) => {
+                    let declared_at = entity_origin(id);
+                    self.entities.insert(
+                        id.clone(),
+                        Entity {
+                            declared_at: declared_at.clone(),
+                            public: skeleton.public,
+                            owner: None,
+                            members: BTreeMap::new(),
+                            shape: EntityShape::Plain,
+                        },
+                    );
+                    if matches!(
+                        &declaration.kind,
+                        DeclarationKind::Trait(declared) if declared.item.supertraits.is_empty()
+                    ) {
+                        self.closed_member_owners.insert(id.clone());
+                    }
+                    add_delivery(
+                        self.bindings.entry(module.clone()).or_default(),
+                        Delivery {
+                            target: id.clone(),
+                            public: skeleton.public,
+                            owner_module: module.clone(),
+                            origin: declared_at,
+                        },
+                        id.namespace,
+                        id.name.clone(),
+                    );
+                    diagnostics.extend(self.index_owned_members(declaration, &skeleton, id));
+                }
             }
-            let declared_at = match &id.site {
-                EntitySite::Source(origin) => Some(origin.clone()),
-                EntitySite::Language | EntitySite::Module(_) => None,
-            };
-            self.entities.insert(
-                id.clone(),
-                Entity {
-                    declared_at: declared_at.clone(),
-                    public,
-                    owner: None,
-                    members: BTreeMap::new(),
-                    shape: EntityShape::Plain,
-                },
-            );
-            if matches!(
-                &declaration.kind,
-                DeclarationKind::Trait(declared) if declared.item.supertraits.is_empty()
-            ) {
-                self.closed_member_owners.insert(id.clone());
-            }
-            add_delivery(
-                self.own_bindings.entry(module.clone()).or_default(),
-                Delivery {
-                    target: id.clone(),
-                    public,
-                    owner_module: module.clone(),
-                    origin: declared_at,
-                },
-                id.namespace,
-                id.name.clone(),
-            );
-            diagnostics.extend(self.index_owned_members(module, &body.origin, declaration, &id));
+            skeletons.push(skeleton);
         }
+        self.skeletons.insert(module.clone(), skeletons);
         diagnostics
     }
 
     fn index_owned_members(
         &mut self,
-        module: &ModuleRef,
-        source: &SourceRef,
         declaration: &Declaration,
+        skeleton: &DeclarationSkeleton,
         owner: &EntityId,
     ) -> Vec<ProjectDiagnostic> {
         let mut diagnostics = Vec::new();
-        let owner_key = owner_key_from_entity(owner);
         match &declaration.kind {
             DeclarationKind::Struct(declared) => {
-                for field in &declared.item.fields {
-                    let id = source_id(
-                        module,
-                        source,
-                        field.name.span,
-                        Namespace::Member,
-                        EntityKind::Field,
-                        &field.name.text,
-                        Some(owner_key.clone()),
-                    );
-                    if let Some(diagnostic) = self.insert_member(
+                for (field, id) in declared.item.fields.iter().zip(&skeleton.members) {
+                    diagnostics.extend(self.insert_member(
                         owner,
-                        id,
+                        id.clone(),
                         field.visibility.is_some(),
                         EntityShape::Plain,
-                    ) {
-                        diagnostics.push(diagnostic);
-                    }
+                    ));
                 }
-                self.insert_self_entity(module, source, owner);
             }
             DeclarationKind::Enum(declared) => {
-                for variant in &declared.item.variants {
+                let variants = declared
+                    .item
+                    .variants
+                    .iter()
+                    .zip(&skeleton.members)
+                    .zip(&skeleton.variant_fields);
+                for ((variant, variant_id), fields) in variants {
                     let shape = match &variant.fields {
                         VariantFields::Unit => EntityShape::ConstructorUnit,
                         VariantFields::Positional(_) => EntityShape::ConstructorPositional,
                         VariantFields::Named(_) => EntityShape::ConstructorNamed,
                     };
-                    let variant_id = source_id(
-                        module,
-                        source,
-                        variant.name.span,
-                        Namespace::Value,
-                        EntityKind::EnumConstructor,
-                        &variant.name.text,
-                        Some(owner_key.clone()),
-                    );
-                    if let Some(diagnostic) = self.insert_member(
+                    diagnostics.extend(self.insert_member(
                         owner,
                         variant_id.clone(),
                         owner_public(self, owner),
                         shape,
-                    ) {
-                        diagnostics.push(diagnostic);
-                    }
-                    let variant_owner = owner_key_from_entity(&variant_id);
-                    match &variant.fields {
-                        VariantFields::Unit => {}
-                        VariantFields::Positional(fields) => {
-                            for (index, field) in fields.iter().enumerate() {
-                                let id = source_id(
-                                    module,
-                                    source,
-                                    field.span,
-                                    Namespace::Member,
-                                    EntityKind::Field,
-                                    &format!("#{index}"),
-                                    Some(variant_owner.clone()),
-                                );
-                                if let Some(diagnostic) =
-                                    self.insert_member(&variant_id, id, true, EntityShape::Plain)
-                                {
-                                    diagnostics.push(diagnostic);
-                                }
-                            }
-                        }
-                        VariantFields::Named(fields) => {
-                            for field in fields {
-                                let id = source_id(
-                                    module,
-                                    source,
-                                    field.name.span,
-                                    Namespace::Member,
-                                    EntityKind::Field,
-                                    &field.name.text,
-                                    Some(variant_owner.clone()),
-                                );
-                                if let Some(diagnostic) =
-                                    self.insert_member(&variant_id, id, true, EntityShape::Plain)
-                                {
-                                    diagnostics.push(diagnostic);
-                                }
-                            }
-                        }
-                    }
-                }
-                self.insert_self_entity(module, source, owner);
-            }
-            DeclarationKind::Trait(declared) => {
-                for member in &declared.item.members {
-                    let (name, namespace, kind) = match &member.kind {
-                        TraitMemberKind::Method(method) => {
-                            (&method.name, Namespace::Value, EntityKind::Method)
-                        }
-                        TraitMemberKind::AssociatedType(associated) => (
-                            &associated.name,
-                            Namespace::Type,
-                            EntityKind::AssociatedType,
-                        ),
-                    };
-                    let id = source_id(
-                        module,
-                        source,
-                        name.span,
-                        namespace,
-                        kind,
-                        &name.text,
-                        Some(owner_key.clone()),
-                    );
-                    if let Some(diagnostic) =
-                        self.insert_member(owner, id, owner_public(self, owner), EntityShape::Plain)
-                    {
-                        diagnostics.push(diagnostic);
-                    }
-                }
-                self.insert_self_entity(module, source, owner);
-            }
-            DeclarationKind::Effect(declared) => {
-                for operation in &declared.item.operations {
-                    let id = source_id(
-                        module,
-                        source,
-                        operation.name.span,
-                        Namespace::Value,
-                        EntityKind::EffectOperation,
-                        &operation.name.text,
-                        Some(owner_key.clone()),
-                    );
-                    if let Some(diagnostic) =
-                        self.insert_member(owner, id, owner_public(self, owner), EntityShape::Plain)
-                    {
-                        diagnostics.push(diagnostic);
+                    ));
+                    for field in fields {
+                        diagnostics.extend(self.insert_member(
+                            variant_id,
+                            field.clone(),
+                            true,
+                            EntityShape::Plain,
+                        ));
                     }
                 }
             }
-            _ => {}
+            DeclarationKind::Trait(_) | DeclarationKind::Effect(_) => {
+                for id in &skeleton.members {
+                    diagnostics.extend(self.insert_member(
+                        owner,
+                        id.clone(),
+                        owner_public(self, owner),
+                        EntityShape::Plain,
+                    ));
+                }
+            }
+            DeclarationKind::Function(_)
+            | DeclarationKind::InherentImpl(_)
+            | DeclarationKind::TraitImpl(_)
+            | DeclarationKind::EffectAlias(_)
+            | DeclarationKind::Extern(_)
+            | DeclarationKind::TypeAlias(_)
+            | DeclarationKind::Const(_)
+            | DeclarationKind::Module(_) => {}
+        }
+        if let Some(self_type) = &skeleton.self_type {
+            self.insert_self_entity(self_type, Some(owner));
         }
         diagnostics
     }
 
     fn index_impl_members(
         &mut self,
-        module: &ModuleRef,
-        source: &SourceRef,
         declaration: &Declaration,
+        skeleton: &DeclarationSkeleton,
     ) -> Vec<ProjectDiagnostic> {
-        let (members, owner_kind) = match &declaration.kind {
-            DeclarationKind::InherentImpl(implementation) => {
-                (&implementation.members, EntityKind::InherentImpl)
-            }
-            DeclarationKind::TraitImpl(implementation) => {
-                (&implementation.members, EntityKind::TraitImpl)
-            }
-            _ => return Vec::new(),
+        let (DeclarationKind::InherentImpl(InherentImplDeclaration { members, .. })
+        | DeclarationKind::TraitImpl(TraitImplDeclaration { members, .. })) = &declaration.kind
+        else {
+            unreachable!("only an impl declares no entity")
         };
         let mut diagnostics = Vec::new();
-        let owner = OwnerKey {
-            module: module.clone(),
-            source: source.clone(),
-            span: declaration.span,
-            kind: owner_kind,
-            name: "impl".to_owned(),
-        };
-        let mut seen = BTreeMap::<(Namespace, String), OriginRef>::new();
-        for member in members {
-            let (name, namespace, kind) = match &member.kind {
-                ImplMemberKind::Function(function) => (
-                    &function.signature.name,
-                    Namespace::Value,
-                    EntityKind::Method,
-                ),
-                ImplMemberKind::AssociatedType(associated) => (
-                    &associated.name,
-                    Namespace::Type,
-                    EntityKind::AssociatedType,
-                ),
-            };
-            let origin = OriginRef {
-                library: module.library(),
-                source: source.clone(),
-                span: name.span,
-            };
-            let key = (namespace, name.text.clone());
+        let mut seen = BTreeMap::<(Namespace, &str), OriginRef>::new();
+        for (member, id) in members.iter().zip(&skeleton.members) {
+            let origin = entity_origin(id).expect("an impl member is declared in source");
+            let key = (id.namespace, id.name.as_str());
             if let Some(previous) = seen.get(&key) {
                 diagnostics.push(ProjectDiagnostic {
                     kind: ProjectDiagnosticKind::MemberConflict {
-                        name: name.text.clone(),
+                        name: id.name.clone(),
                     },
                     primary: Some(origin.clone()),
                     related: vec![previous.clone()],
@@ -1556,18 +1651,9 @@ impl ResolverState {
             } else {
                 seen.insert(key, origin.clone());
             }
-            let id = source_id(
-                module,
-                source,
-                name.span,
-                namespace,
-                kind,
-                &name.text,
-                Some(owner.clone()),
-            );
-            diagnostics.extend(type_declaration_name_diagnostic(&id));
+            diagnostics.extend(type_declaration_name_diagnostic(id));
             self.entities.insert(
-                id,
+                id.clone(),
                 Entity {
                     declared_at: Some(origin),
                     public: member.visibility.is_some(),
@@ -1577,7 +1663,9 @@ impl ResolverState {
                 },
             );
         }
-        self.insert_impl_self(module, source, declaration.span, owner_kind);
+        if let Some(self_type) = &skeleton.self_type {
+            self.insert_self_entity(self_type, None);
+        }
         diagnostics
     }
 
@@ -1588,10 +1676,7 @@ impl ResolverState {
         public: bool,
         shape: EntityShape,
     ) -> Option<ProjectDiagnostic> {
-        let declared_at = match &id.site {
-            EntitySite::Source(origin) => Some(origin.clone()),
-            EntitySite::Language | EntitySite::Module(_) => None,
-        };
+        let declared_at = entity_origin(&id);
         let existing = self
             .entities
             .get(owner)
@@ -1634,111 +1719,80 @@ impl ResolverState {
         diagnostic
     }
 
-    fn insert_self_entity(&mut self, module: &ModuleRef, source: &SourceRef, owner: &EntityId) {
-        let id = source_id(
-            module,
-            source,
-            owner_site_span(owner),
-            Namespace::Type,
-            EntityKind::SelfType,
-            "Self",
-            Some(owner_key_from_entity(owner)),
-        );
+    fn insert_self_entity(&mut self, self_type: &EntityId, owner: Option<&EntityId>) {
         self.entities.insert(
-            id,
+            self_type.clone(),
             Entity {
                 declared_at: None,
                 public: false,
-                owner: Some(owner.clone()),
+                owner: owner.cloned(),
                 members: BTreeMap::new(),
                 shape: EntityShape::Plain,
             },
         );
     }
 
-    fn insert_impl_self(
-        &mut self,
-        module: &ModuleRef,
-        source: &SourceRef,
-        span: Span,
-        kind: EntityKind,
-    ) {
-        let owner = OwnerKey {
-            module: module.clone(),
-            source: source.clone(),
-            span,
-            kind,
-            name: "impl".to_owned(),
-        };
-        let id = source_id(
-            module,
-            source,
-            span,
-            Namespace::Type,
-            EntityKind::SelfType,
-            "Self",
-            Some(owner),
-        );
-        self.entities.insert(
-            id,
-            Entity {
-                declared_at: None,
-                public: false,
-                owner: None,
-                members: BTreeMap::new(),
-                shape: EntityShape::Plain,
-            },
-        );
-    }
-
+    /// Looks every directive up again, in rounds over the directives in order,
+    /// until no binding changes. A round skips a directive when no binding
+    /// its last lookup read has changed since, as its lookup would find the
+    /// same.
     fn resolve_imports(&mut self) -> Result<(), ProjectDiagnostic> {
-        loop {
+        let mut readers = BTreeMap::<(ModuleRef, String), BTreeSet<usize>>::new();
+        let mut pending = (0..self.imports.len()).collect::<BTreeSet<_>>();
+        let mut next = 0;
+        while let Some(index) = pending
+            .range(next..)
+            .next()
+            .or_else(|| pending.first())
+            .copied()
+        {
+            pending.remove(&index);
+            next = index + 1;
+            let mut consulted = BTreeSet::new();
+            let outcome = {
+                let directive = &self.imports[index];
+                self.lookup_import_path(&directive.module, &directive.path, &mut consulted)
+            };
+            for key in consulted {
+                readers.entry(key).or_default().insert(index);
+            }
+            let directive = &mut self.imports[index];
+            if directive.invalid.is_none() {
+                directive.invalid = outcome.invalid;
+            }
+            directive.inaccessible.extend(outcome.inaccessible);
             let mut changed = false;
-            for index in 0..self.imports.len() {
-                let outcome = {
-                    let directive = &self.imports[index];
-                    self.lookup_import_path(&directive.module, &directive.path)
-                };
-                let directive = &mut self.imports[index];
-                if directive.invalid.is_none() {
-                    directive.invalid = outcome.invalid;
+            for target in outcome.accessible {
+                if !directive.candidates.insert(target.clone())
+                    || target.namespace == Namespace::Member
+                {
+                    continue;
                 }
-                let old_candidates = directive.candidates.len();
-                let old_inaccessible = directive.inaccessible.len();
-                directive.candidates.extend(outcome.accessible);
-                directive.inaccessible.extend(outcome.inaccessible);
-                changed |= directive.candidates.len() != old_candidates
-                    || directive.inaccessible.len() != old_inaccessible;
-
-                let deliveries = directive.candidates.iter().cloned().collect::<Vec<_>>();
-                for target in deliveries {
-                    let namespace = target.namespace;
-                    if namespace == Namespace::Member {
-                        continue;
-                    }
-                    let table = self.bindings.entry(directive.module.clone()).or_default();
-                    let key = (namespace, directive.local_name.clone());
-                    let entry = table.entry(key).or_default();
-                    if let Some(existing) = entry.get_mut(&target) {
-                        let was_public = existing.public;
-                        existing.public |= directive.public;
-                        changed |= existing.public != was_public;
-                    } else {
-                        entry.insert(
-                            target.clone(),
-                            Delivery {
-                                target,
-                                public: directive.public,
-                                owner_module: directive.module.clone(),
-                                origin: Some(directive.origin.clone()),
-                            },
-                        );
-                        changed = true;
-                    }
+                let table = self.bindings.entry(directive.module.clone()).or_default();
+                let key = (target.namespace, directive.local_name.clone());
+                let entry = table.entry(key).or_default();
+                if let Some(existing) = entry.get_mut(&target) {
+                    let was_public = existing.public;
+                    existing.public |= directive.public;
+                    changed |= existing.public != was_public;
+                } else {
+                    entry.insert(
+                        target.clone(),
+                        Delivery {
+                            target,
+                            public: directive.public,
+                            owner_module: directive.module.clone(),
+                            origin: Some(directive.origin.clone()),
+                        },
+                    );
+                    changed = true;
                 }
             }
-            if !changed {
-                break;
+            if changed
+                && let Some(readers) =
+                    readers.get(&(directive.module.clone(), directive.local_name.clone()))
+            {
+                pending.extend(readers);
             }
         }
 
@@ -1755,22 +1809,24 @@ impl ResolverState {
         Ok(())
     }
 
-    fn lookup_import_path(&self, module: &ModuleRef, path: &Path) -> LookupOutcome {
-        self.lookup_global_path(module, module, path)
-    }
-
-    fn lookup_global_path(
+    /// Looks up `path` as written in an import directive of `module`, and
+    /// records in `consulted` every binding the lookup reads.
+    fn lookup_import_path(
         &self,
-        current: &ModuleRef,
-        requester: &ModuleRef,
+        module: &ModuleRef,
         path: &Path,
+        consulted: &mut BTreeSet<(ModuleRef, String)>,
     ) -> LookupOutcome {
-        let Some((mut containers, start, anchored)) = self.lookup_path_start(current, path) else {
-            return LookupOutcome::invalid(ProjectDiagnosticKind::InvalidPath);
+        let (mut containers, start, anchored) = match path_start(module, path) {
+            None => return LookupOutcome::invalid(ProjectDiagnosticKind::InvalidPath),
+            Some(PathStart::EscapesRoot) => {
+                return LookupOutcome::invalid(ProjectDiagnosticKind::PathEscapesRoot);
+            }
+            Some(PathStart::Module { module, index }) => {
+                (ContainerOutcome::module(module), index, true)
+            }
+            Some(PathStart::Name(_)) => (ContainerOutcome::module(module.clone()), 0, false),
         };
-        if containers.escaped_root {
-            return LookupOutcome::invalid(ProjectDiagnosticKind::PathEscapesRoot);
-        }
         if start == path.segments.len() {
             let mut outcome = LookupOutcome::default();
             for container in containers.accessible {
@@ -1792,10 +1848,11 @@ impl ResolverState {
             let include_language = !anchored && start == 0 && offset == 0;
             containers = self.lookup_container_members(
                 &containers,
-                requester,
+                module,
                 &identifier.text,
                 include_language,
                 terminal,
+                consulted,
             );
             inaccessible.extend(containers.inaccessible.iter().filter_map(|container| {
                 match container {
@@ -1823,45 +1880,6 @@ impl ResolverState {
         LookupOutcome::default()
     }
 
-    fn lookup_path_start(
-        &self,
-        current: &ModuleRef,
-        path: &Path,
-    ) -> Option<(ContainerOutcome, usize, bool)> {
-        let first = path.segments.first()?;
-        match first {
-            PathSegment::Super(_) => {
-                let mut base = current.clone();
-                let mut index = 0;
-                while matches!(path.segments.get(index), Some(PathSegment::Super(_))) {
-                    let Some(parent) = base.parent() else {
-                        return Some((ContainerOutcome::escaped(), index, true));
-                    };
-                    base = parent;
-                    index += 1;
-                }
-                Some((ContainerOutcome::module(base), index, true))
-            }
-            PathSegment::Identifier(identifier)
-                if path.segments.len() > 1 && identifier.text == "root" =>
-            {
-                Some((
-                    ContainerOutcome::module(ModuleRef::root(current.library())),
-                    1,
-                    true,
-                ))
-            }
-            PathSegment::Identifier(identifier)
-                if path.segments.len() > 1 && identifier.text == "self" =>
-            {
-                Some((ContainerOutcome::module(current.clone()), 1, true))
-            }
-            PathSegment::Identifier(_) => {
-                Some((ContainerOutcome::module(current.clone()), 0, false))
-            }
-        }
-    }
-
     fn lookup_container_members(
         &self,
         containers: &ContainerOutcome,
@@ -1869,11 +1887,13 @@ impl ResolverState {
         name: &str,
         include_language: bool,
         terminal: bool,
+        consulted: &mut BTreeSet<(ModuleRef, String)>,
     ) -> ContainerOutcome {
         let mut result = ContainerOutcome::default();
         for container in &containers.accessible {
             match container {
                 LookupContainer::Module(module) => {
+                    consulted.insert((module.clone(), name.to_owned()));
                     self.lookup_module_name(
                         module,
                         requester,
@@ -1905,8 +1925,7 @@ impl ResolverState {
             let key = (namespace, name.to_owned());
             if let Some(deliveries) = table.and_then(|table| table.get(&key)) {
                 for delivery in deliveries.values() {
-                    let accessible =
-                        delivery.public || requester.is_descendant_of(&delivery.owner_module);
+                    let accessible = is_visible(delivery.public, &delivery.owner_module, requester);
                     let target = if delivery.target.kind == EntityKind::Module && !terminal {
                         LookupContainer::Module(delivery.target.module.clone())
                     } else {
@@ -1958,7 +1977,7 @@ impl ResolverState {
             let Some(target_metadata) = self.entities.get(target) else {
                 continue;
             };
-            let accessible = target_metadata.public || requester.is_descendant_of(&target.module);
+            let accessible = is_visible(target_metadata.public, &target.module, requester);
             let container = LookupContainer::Entity(target.clone());
             if accessible {
                 result.accessible.insert(container);
@@ -2078,33 +2097,35 @@ impl ResolverState {
         let Some(last_name) = path_terminal_name(&directive.path) else {
             return Vec::new();
         };
+        let named = |module: &ModuleRef| {
+            self.module_imports(module)
+                .iter()
+                .filter(|candidate| candidate.local_name == last_name)
+        };
         let mut prefix = directive.path.clone();
         prefix.segments.pop();
         if prefix.segments.is_empty() {
-            return self
-                .imports
-                .iter()
-                .filter(|candidate| {
-                    candidate.module == directive.module && candidate.local_name == last_name
-                })
-                .collect();
+            return named(&directive.module).collect();
         }
         prefix.span.end = prefix
             .segments
             .last()
             .map(path_segment_span)
             .map_or(prefix.span.start, |span| span.end);
-        let outcome = self.lookup_global_path(&directive.module, &directive.module, &prefix);
+        let outcome = self.lookup_import_path(&directive.module, &prefix, &mut BTreeSet::new());
         outcome
             .accessible
             .iter()
             .filter(|entity| entity.kind == EntityKind::Module)
-            .flat_map(|entity| {
-                self.imports.iter().filter(|candidate| {
-                    candidate.module == entity.module && candidate.local_name == last_name
-                })
-            })
+            .flat_map(|entity| named(&entity.module))
             .collect()
+    }
+
+    /// The import directives of `module`, in source order.
+    fn module_imports(&self, module: &ModuleRef) -> &[ImportDirective] {
+        self.module_imports
+            .get(module)
+            .map_or(&[], |range| &self.imports[range.clone()])
     }
 
     fn constructor_owner_diagnostics(&self) -> Vec<(ModuleRef, ProjectDiagnostic)> {
@@ -2118,9 +2139,9 @@ impl ResolverState {
                 .map(|delivery| delivery.target.clone())
                 .collect::<BTreeSet<_>>();
             for directive in self
-                .imports
+                .module_imports(module)
                 .iter()
-                .filter(|directive| directive.module == *module && directive.public)
+                .filter(|directive| directive.public)
             {
                 let Some(target) = directive.candidates.first() else {
                     continue;
@@ -2157,15 +2178,15 @@ impl ResolverState {
 
     fn resolve_bodies(mut self) -> Result<ResolvedProject, ProjectDiagnostic> {
         let module_inputs = std::mem::take(&mut self.modules);
+        let mut skeletons = std::mem::take(&mut self.skeletons);
         let mut resolved_modules = Vec::new();
         let mut diagnostics = Vec::new();
         for (module, info) in module_inputs {
             let body = info.body;
             let resolved_body = if let Some(body) = body {
                 let imports = self
-                    .imports
+                    .module_imports(&module)
                     .iter()
-                    .filter(|directive| directive.module == module)
                     .map(|directive| ResolvedImport {
                         origin: directive.origin.clone(),
                         public: directive.public,
@@ -2193,11 +2214,14 @@ impl ResolverState {
                     }
                     None => None,
                 };
+                let skeletons = skeletons
+                    .remove(&module)
+                    .expect("every module body is indexed");
                 let mut declarations = Vec::new();
-                for declaration in &body.declarations {
+                for (declaration, skeleton) in body.declarations.iter().zip(&skeletons) {
                     let mut resolver =
                         BodyResolver::new(&mut self, module.clone(), body.origin.clone());
-                    match resolver.resolve_declaration(declaration) {
+                    match resolver.resolve_declaration(declaration, skeleton) {
                         Ok(declaration) => declarations.push(declaration),
                         Err(diagnostic) => {
                             failed = true;
@@ -2229,401 +2253,49 @@ impl ResolverState {
             return Err(diagnostic);
         }
         let modules = resolved_modules.into_iter().collect::<BTreeMap<_, _>>();
-        let core_roles = self
-            .core_roles
-            .take()
-            .expect("core roles are indexed before body resolution");
-        validate_core_profile(self.core, &modules, &core_roles)?;
+        validate_core_profile(self.core, &modules, &self.core_entities)?;
         Ok(ResolvedProject {
             entry: self.entry,
             core: self.core,
             dependencies: self.dependencies,
             modules,
             entities: self.entities,
-            core_roles,
+            core_roles: core_roles(&self.core_entities),
         })
     }
 }
 
+/// Checks what only the resolved core root shows: first the declaration of
+/// every role, then the members of every trait role, each in profile order.
 fn validate_core_profile(
     core: LibraryId,
     modules: &BTreeMap<ModuleRef, ResolvedModule>,
-    roles: &CoreRoles,
+    roles: &CoreEntities,
 ) -> Result<(), ProjectDiagnostic> {
     let body = modules
         .get(&ModuleRef::root(core))
         .and_then(|module| module.body.as_ref())
         .expect("the resolved core root always has a body");
-
-    let option = resolved_core_declaration(body, &roles.option.declaration);
-    let ResolvedDeclarationKind::Enum {
-        type_parameters,
-        variants,
-    } = &option.kind
-    else {
-        unreachable!("the core declaration category was checked before body resolution")
-    };
-    let option_parameter = &type_parameters[0].binding.identity;
-    let some = variants
-        .iter()
-        .find(|variant| variant.identity == roles.option.some)
-        .expect("the indexed Option::Some variant is resolved");
-    let some_payload_valid = matches!(
-        &some.fields,
-        ResolvedVariantFields::Positional(fields)
-            if fields.len() == 1 && resolved_type_is_exact(&fields[0], option_parameter)
-    );
-    if !some_payload_valid {
-        return Err(core_role_diagnostic(
-            core,
-            "Option",
-            Some("Some"),
-            CoreRoleIssue::VariantPayload,
-            &roles.option.some,
-        ));
-    }
-    let none = variants
-        .iter()
-        .find(|variant| variant.identity == roles.option.none)
-        .expect("the indexed Option::None variant is resolved");
-    if !matches!(none.fields, ResolvedVariantFields::Unit) {
-        return Err(core_role_diagnostic(
-            core,
-            "Option",
-            Some("None"),
-            CoreRoleIssue::VariantPayload,
-            &roles.option.none,
-        ));
-    }
-
-    let ordering = resolved_core_declaration(body, &roles.ordering.declaration);
-    let ResolvedDeclarationKind::Enum { variants, .. } = &ordering.kind else {
-        unreachable!("the core declaration category was checked before body resolution")
-    };
-    for (name, identity) in [
-        ("Less", &roles.ordering.less),
-        ("Equal", &roles.ordering.equal),
-        ("Greater", &roles.ordering.greater),
-    ] {
-        let variant = variants
-            .iter()
-            .find(|variant| variant.identity == *identity)
-            .expect("the indexed Ordering variant is resolved");
-        if !matches!(variant.fields, ResolvedVariantFields::Unit) {
-            return Err(core_role_diagnostic(
-                core,
-                "Ordering",
-                Some(name),
-                CoreRoleIssue::VariantPayload,
-                identity,
-            ));
+    for profile in CORE_PROFILE {
+        let role = &roles[profile.name];
+        match &profile.shape {
+            CoreRoleShape::Enum(variants) => {
+                validate_core_variants(core, body, profile.name, role, variants)?;
+            }
+            CoreRoleShape::Trait { supertraits, .. } => {
+                validate_core_supertraits(core, body, profile.name, role, supertraits, roles)?;
+            }
         }
     }
-
-    let partial_eq_members = validate_core_trait_supertraits(
-        core,
-        body,
-        "PartialEq",
-        &roles.partial_eq.declaration,
-        &[],
-    )?;
-    let eq_members = validate_core_trait_supertraits(
-        core,
-        body,
-        "Eq",
-        &roles.eq,
-        &[&roles.partial_eq.declaration],
-    )?;
-    debug_assert!(eq_members.is_empty());
-    let partial_ord_members = validate_core_trait_supertraits(
-        core,
-        body,
-        "PartialOrd",
-        &roles.partial_ord.declaration,
-        &[&roles.partial_eq.declaration],
-    )?;
-    let ord_members = validate_core_trait_supertraits(
-        core,
-        body,
-        "Ord",
-        &roles.ord.declaration,
-        &[&roles.eq, &roles.partial_ord.declaration],
-    )?;
-    let drop_members =
-        validate_core_trait_supertraits(core, body, "Drop", &roles.drop.declaration, &[])?;
-    let clone_members =
-        validate_core_trait_supertraits(core, body, "Clone", &roles.clone.declaration, &[])?;
-    let copy_members = validate_core_trait_supertraits(
-        core,
-        body,
-        "Copy",
-        &roles.copy,
-        &[&roles.clone.declaration],
-    )?;
-    debug_assert!(copy_members.is_empty());
-    let display_members =
-        validate_core_trait_supertraits(core, body, "Display", &roles.display.declaration, &[])?;
-    let debug_members =
-        validate_core_trait_supertraits(core, body, "Debug", &roles.debug.declaration, &[])?;
-    let hash_members =
-        validate_core_trait_supertraits(core, body, "Hash", &roles.hash.declaration, &[])?;
-    let iterator_members =
-        validate_core_trait_supertraits(core, body, "Iterator", &roles.iterator.declaration, &[])?;
-    let iterable_members =
-        validate_core_trait_supertraits(core, body, "Iterable", &roles.iterable.declaration, &[])?;
-
-    let bool_type = language_id(Namespace::Type, EntityKind::LanguageType, "Bool", None);
-    let unit_type = language_id(Namespace::Type, EntityKind::LanguageType, "Unit", None);
-    let str_type = language_id(Namespace::Type, EntityKind::LanguageType, "Str", None);
-    let int_type = language_id(Namespace::Type, EntityKind::LanguageType, "Int", None);
-
-    let (parameters, result) = validate_core_method_header(
-        core,
-        "PartialEq",
-        "eq",
-        &roles.partial_eq.method,
-        partial_eq_members,
-        &[Some(BorrowKind::Shared), Some(BorrowKind::Shared)],
-        CoreMethodEffect::ClosedEmpty,
-    )?;
-    require_core_self_parameter(core, "PartialEq", "eq", &roles.partial_eq, 0, parameters[0])?;
-    require_core_self_parameter(core, "PartialEq", "eq", &roles.partial_eq, 1, parameters[1])?;
-    require_core_return_type(
-        core,
-        "PartialEq",
-        "eq",
-        &roles.partial_eq.method,
-        result,
-        |ty| resolved_type_is_exact(ty, &bool_type),
-    )?;
-
-    let (parameters, result) = validate_core_method_header(
-        core,
-        "PartialOrd",
-        "partial_cmp",
-        &roles.partial_ord.method,
-        partial_ord_members,
-        &[Some(BorrowKind::Shared), Some(BorrowKind::Shared)],
-        CoreMethodEffect::ClosedEmpty,
-    )?;
-    require_core_self_parameter(
-        core,
-        "PartialOrd",
-        "partial_cmp",
-        &roles.partial_ord,
-        0,
-        parameters[0],
-    )?;
-    require_core_self_parameter(
-        core,
-        "PartialOrd",
-        "partial_cmp",
-        &roles.partial_ord,
-        1,
-        parameters[1],
-    )?;
-    require_core_return_type(
-        core,
-        "PartialOrd",
-        "partial_cmp",
-        &roles.partial_ord.method,
-        result,
-        |ty| {
-            resolved_type_is_unary_application(ty, &roles.option.declaration, |argument| {
-                resolved_type_is_exact(argument, &roles.ordering.declaration)
-            })
-        },
-    )?;
-
-    let (parameters, result) = validate_core_method_header(
-        core,
-        "Ord",
-        "cmp",
-        &roles.ord.method,
-        ord_members,
-        &[Some(BorrowKind::Shared), Some(BorrowKind::Shared)],
-        CoreMethodEffect::ClosedEmpty,
-    )?;
-    require_core_self_parameter(core, "Ord", "cmp", &roles.ord, 0, parameters[0])?;
-    require_core_self_parameter(core, "Ord", "cmp", &roles.ord, 1, parameters[1])?;
-    require_core_return_type(core, "Ord", "cmp", &roles.ord.method, result, |ty| {
-        resolved_type_is_exact(ty, &roles.ordering.declaration)
-    })?;
-
-    validate_simple_core_method(
-        core,
-        "Drop",
-        "drop",
-        &roles.drop,
-        drop_members,
-        Some(BorrowKind::Mutable),
-        &unit_type,
-    )?;
-    let (parameters, result) = validate_core_method_header(
-        core,
-        "Clone",
-        "clone",
-        &roles.clone.method,
-        clone_members,
-        &[Some(BorrowKind::Shared)],
-        CoreMethodEffect::Inferred,
-    )?;
-    require_core_self_parameter(core, "Clone", "clone", &roles.clone, 0, parameters[0])?;
-    require_core_return_type(core, "Clone", "clone", &roles.clone.method, result, |ty| {
-        resolved_type_is_self(ty, &roles.clone.declaration)
-    })?;
-    validate_simple_core_method(
-        core,
-        "Display",
-        "to_str",
-        &roles.display,
-        display_members,
-        Some(BorrowKind::Shared),
-        &str_type,
-    )?;
-    validate_simple_core_method(
-        core,
-        "Debug",
-        "debug",
-        &roles.debug,
-        debug_members,
-        Some(BorrowKind::Shared),
-        &str_type,
-    )?;
-    validate_simple_core_method(
-        core,
-        "Hash",
-        "hash",
-        &roles.hash,
-        hash_members,
-        Some(BorrowKind::Shared),
-        &int_type,
-    )?;
-
-    let iterator_item = resolved_core_associated_type(iterator_members, &roles.iterator.item);
-    if !iterator_item.0.is_empty() {
-        return Err(core_role_diagnostic(
-            core,
-            "Iterator",
-            Some("Item"),
-            CoreRoleIssue::AssociatedTypeBounds,
-            &roles.iterator.item,
-        ));
+    for profile in CORE_PROFILE {
+        match &profile.shape {
+            CoreRoleShape::Enum(_) => {}
+            CoreRoleShape::Trait { members, .. } => {
+                let role = &roles[profile.name];
+                validate_core_trait_members(core, body, profile.name, role, members, roles)?;
+            }
+        }
     }
-    if iterator_item.1.is_some() {
-        return Err(core_role_diagnostic(
-            core,
-            "Iterator",
-            Some("Item"),
-            CoreRoleIssue::AssociatedTypeDefault,
-            &roles.iterator.item,
-        ));
-    }
-    let (parameters, result) = validate_core_method_header(
-        core,
-        "Iterator",
-        "next",
-        &roles.iterator.next,
-        iterator_members,
-        &[Some(BorrowKind::Mutable)],
-        CoreMethodEffect::Inferred,
-    )?;
-    require_core_self_parameter(
-        core,
-        "Iterator",
-        "next",
-        &CoreMethodRole {
-            declaration: roles.iterator.declaration.clone(),
-            method: roles.iterator.next.clone(),
-        },
-        0,
-        parameters[0],
-    )?;
-    require_core_return_type(
-        core,
-        "Iterator",
-        "next",
-        &roles.iterator.next,
-        result,
-        |ty| {
-            resolved_type_is_unary_application(ty, &roles.option.declaration, |argument| {
-                resolved_type_is_self_projection(
-                    argument,
-                    &roles.iterator.declaration,
-                    &roles.iterator.item,
-                )
-            })
-        },
-    )?;
-
-    let iterable_item = resolved_core_associated_type(iterable_members, &roles.iterable.item);
-    if !iterable_item.0.is_empty() {
-        return Err(core_role_diagnostic(
-            core,
-            "Iterable",
-            Some("Item"),
-            CoreRoleIssue::AssociatedTypeBounds,
-            &roles.iterable.item,
-        ));
-    }
-    if iterable_item.1.is_some() {
-        return Err(core_role_diagnostic(
-            core,
-            "Iterable",
-            Some("Item"),
-            CoreRoleIssue::AssociatedTypeDefault,
-            &roles.iterable.item,
-        ));
-    }
-    let iterable_iter = resolved_core_associated_type(iterable_members, &roles.iterable.iter_type);
-    if iterable_iter.1.is_some() {
-        return Err(core_role_diagnostic(
-            core,
-            "Iterable",
-            Some("Iter"),
-            CoreRoleIssue::AssociatedTypeDefault,
-            &roles.iterable.iter_type,
-        ));
-    }
-    if iterable_iter.0.len() != 1
-        || !resolved_iterator_bound_matches(&iterable_iter.0[0], &roles.iterator, &roles.iterable)
-    {
-        return Err(core_role_diagnostic(
-            core,
-            "Iterable",
-            Some("Iter"),
-            CoreRoleIssue::AssociatedTypeBounds,
-            &roles.iterable.iter_type,
-        ));
-    }
-    let (parameters, result) = validate_core_method_header(
-        core,
-        "Iterable",
-        "iter",
-        &roles.iterable.iter,
-        iterable_members,
-        &[Some(BorrowKind::Shared)],
-        CoreMethodEffect::Inferred,
-    )?;
-    let iterable_method = CoreMethodRole {
-        declaration: roles.iterable.declaration.clone(),
-        method: roles.iterable.iter.clone(),
-    };
-    require_core_self_parameter(core, "Iterable", "iter", &iterable_method, 0, parameters[0])?;
-    require_core_return_type(
-        core,
-        "Iterable",
-        "iter",
-        &roles.iterable.iter,
-        result,
-        |ty| {
-            resolved_type_is_self_projection(
-                ty,
-                &roles.iterable.declaration,
-                &roles.iterable.iter_type,
-            )
-        },
-    )?;
     Ok(())
 }
 
@@ -2637,22 +2309,76 @@ fn resolved_core_declaration<'a>(
         .expect("every indexed core role has one resolved declaration")
 }
 
-fn validate_core_trait_supertraits<'a>(
-    core: LibraryId,
+/// The supertraits and members of a resolved core trait.
+fn resolved_core_trait<'a>(
     body: &'a ResolvedModuleBody,
-    role: &str,
     identity: &EntityId,
-    expected: &[&EntityId],
-) -> Result<&'a [ResolvedTraitMember], ProjectDiagnostic> {
-    let declaration = resolved_core_declaration(body, identity);
+) -> (&'a [ResolvedNamedType], &'a [ResolvedTraitMember]) {
     let ResolvedDeclarationKind::Trait {
         supertraits,
         members,
         ..
-    } = &declaration.kind
+    } = &resolved_core_declaration(body, identity).kind
     else {
         unreachable!("the core declaration category was checked before body resolution")
     };
+    (supertraits, members)
+}
+
+/// Checks the payload types of an enum role's variants. The index phase has
+/// already checked each variant's shape.
+fn validate_core_variants(
+    core: LibraryId,
+    body: &ResolvedModuleBody,
+    role_name: &str,
+    role: &CoreRoleEntities,
+    expected: &[(&'static str, CoreVariant)],
+) -> Result<(), ProjectDiagnostic> {
+    let ResolvedDeclarationKind::Enum {
+        type_parameters,
+        variants,
+    } = &resolved_core_declaration(body, &role.declaration).kind
+    else {
+        unreachable!("the core declaration category was checked before body resolution")
+    };
+    for (name, shape) in expected {
+        let identity = &role.members[name];
+        match shape {
+            CoreVariant::Unit => {}
+            CoreVariant::Parameter => {
+                let variant = variants
+                    .iter()
+                    .find(|variant| variant.identity == *identity)
+                    .expect("every indexed core variant is resolved");
+                let parameter = &type_parameters[0].binding.identity;
+                if !matches!(
+                    &variant.fields,
+                    ResolvedVariantFields::Positional(fields)
+                        if fields.len() == 1 && resolved_type_is_exact(&fields[0], parameter)
+                ) {
+                    return Err(core_role_diagnostic(
+                        core,
+                        role_name,
+                        Some(name),
+                        CoreRoleIssue::VariantPayload,
+                        identity,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_core_supertraits(
+    core: LibraryId,
+    body: &ResolvedModuleBody,
+    role_name: &str,
+    role: &CoreRoleEntities,
+    expected: &[&'static str],
+    roles: &CoreEntities,
+) -> Result<(), ProjectDiagnostic> {
+    let (supertraits, _) = resolved_core_trait(body, &role.declaration);
     let actual = supertraits
         .iter()
         .filter_map(|supertrait| {
@@ -2664,24 +2390,71 @@ fn validate_core_trait_supertraits<'a>(
         .collect::<BTreeSet<_>>();
     let expected = expected
         .iter()
-        .map(|identity| (*identity).clone())
+        .map(|name| roles[name].declaration.clone())
         .collect::<BTreeSet<_>>();
     if supertraits.len() != expected.len() || actual != expected {
         return Err(core_role_diagnostic(
             core,
-            role,
+            role_name,
             None,
             CoreRoleIssue::Supertraits,
-            identity,
+            &role.declaration,
         ));
     }
-    Ok(members)
+    Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum CoreMethodEffect {
-    ClosedEmpty,
-    Inferred,
+fn validate_core_trait_members(
+    core: LibraryId,
+    body: &ResolvedModuleBody,
+    role_name: &str,
+    role: &CoreRoleEntities,
+    expected: &[CoreMember],
+    roles: &CoreEntities,
+) -> Result<(), ProjectDiagnostic> {
+    let (_, members) = resolved_core_trait(body, &role.declaration);
+    for member in expected {
+        let identity = &role.members[member.name()];
+        match member {
+            CoreMember::AssociatedType { name, bound } => {
+                let (bounds, default) = resolved_core_associated_type(members, identity);
+                let error =
+                    |issue| core_role_diagnostic(core, role_name, Some(name), issue, identity);
+                if bound.is_none() && !bounds.is_empty() {
+                    return Err(error(CoreRoleIssue::AssociatedTypeBounds));
+                }
+                if default.is_some() {
+                    return Err(error(CoreRoleIssue::AssociatedTypeDefault));
+                }
+                if let Some(bound) = bound
+                    && (bounds.len() != 1 || !core_bound_matches(&bounds[0], bound, role, roles))
+                {
+                    return Err(error(CoreRoleIssue::AssociatedTypeBounds));
+                }
+            }
+            CoreMember::Method {
+                name,
+                parameters,
+                effect,
+                result,
+            } => {
+                let (parameter_types, result_type) = validate_core_method_header(
+                    core, role_name, name, identity, members, parameters, *effect,
+                )?;
+                let error =
+                    |issue| core_role_diagnostic(core, role_name, Some(name), issue, identity);
+                for (index, ty) in parameter_types.into_iter().enumerate() {
+                    if ty.is_some_and(|ty| !resolved_type_is_self(ty, &role.declaration)) {
+                        return Err(error(CoreRoleIssue::ParameterType { index }));
+                    }
+                }
+                if !core_type_matches(result_type, *result, role, roles) {
+                    return Err(error(CoreRoleIssue::ReturnType));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_core_method_header<'a>(
@@ -2690,7 +2463,7 @@ fn validate_core_method_header<'a>(
     member_name: &str,
     identity: &EntityId,
     members: &'a [ResolvedTraitMember],
-    expected_modes: &[Option<BorrowKind>],
+    expected_modes: &[BorrowKind],
     expected_effect: CoreMethodEffect,
 ) -> Result<(Vec<Option<&'a ResolvedType>>, &'a ResolvedType), ProjectDiagnostic> {
     let member = members
@@ -2744,14 +2517,14 @@ fn validate_core_method_header<'a>(
         signature.parameters.iter().zip(expected_modes).enumerate()
     {
         let actual_mode = parameter.borrow.map(|(_, kind)| kind);
-        if actual_mode != *expected_mode {
+        if actual_mode != Some(*expected_mode) {
             return Err(core_role_diagnostic(
                 core,
                 role,
                 Some(member_name),
                 CoreRoleIssue::ParameterBorrow {
                     index,
-                    expected: *expected_mode,
+                    expected: Some(*expected_mode),
                     actual: actual_mode,
                 },
                 identity,
@@ -2801,72 +2574,6 @@ fn validate_core_method_header<'a>(
     Ok((parameter_types, result))
 }
 
-fn require_core_self_parameter(
-    core: LibraryId,
-    role: &str,
-    member: &str,
-    method: &CoreMethodRole,
-    index: usize,
-    ty: Option<&ResolvedType>,
-) -> Result<(), ProjectDiagnostic> {
-    if ty.is_none_or(|ty| resolved_type_is_self(ty, &method.declaration)) {
-        Ok(())
-    } else {
-        Err(core_role_diagnostic(
-            core,
-            role,
-            Some(member),
-            CoreRoleIssue::ParameterType { index },
-            &method.method,
-        ))
-    }
-}
-
-fn require_core_return_type(
-    core: LibraryId,
-    role: &str,
-    member: &str,
-    identity: &EntityId,
-    ty: &ResolvedType,
-    matches: impl FnOnce(&ResolvedType) -> bool,
-) -> Result<(), ProjectDiagnostic> {
-    if matches(ty) {
-        Ok(())
-    } else {
-        Err(core_role_diagnostic(
-            core,
-            role,
-            Some(member),
-            CoreRoleIssue::ReturnType,
-            identity,
-        ))
-    }
-}
-
-fn validate_simple_core_method(
-    core: LibraryId,
-    role: &str,
-    member: &str,
-    method: &CoreMethodRole,
-    members: &[ResolvedTraitMember],
-    mode: Option<BorrowKind>,
-    result_type: &EntityId,
-) -> Result<(), ProjectDiagnostic> {
-    let (parameters, result) = validate_core_method_header(
-        core,
-        role,
-        member,
-        &method.method,
-        members,
-        &[mode],
-        CoreMethodEffect::Inferred,
-    )?;
-    require_core_self_parameter(core, role, member, method, 0, parameters[0])?;
-    require_core_return_type(core, role, member, &method.method, result, |ty| {
-        resolved_type_is_exact(ty, result_type)
-    })
-}
-
 fn resolved_core_associated_type<'a>(
     members: &'a [ResolvedTraitMember],
     identity: &EntityId,
@@ -2883,12 +2590,41 @@ fn resolved_core_associated_type<'a>(
     }
 }
 
-fn resolved_iterator_bound_matches(
-    bound: &ResolvedNamedType,
-    iterator: &CoreIteratorRole,
-    iterable: &CoreIterableRole,
+/// Whether `ty` is `expected` written inside the declaration of `role`.
+fn core_type_matches(
+    ty: &ResolvedType,
+    expected: CoreType,
+    role: &CoreRoleEntities,
+    roles: &CoreEntities,
 ) -> bool {
-    if reference_exact_target(&bound.reference) != Some(&iterator.declaration)
+    match expected {
+        CoreType::Language(name) => resolved_type_is_exact(
+            ty,
+            &language_id(Namespace::Type, EntityKind::LanguageType, name, None),
+        ),
+        CoreType::Role(name) => resolved_type_is_exact(ty, &roles[name].declaration),
+        CoreType::SelfType => resolved_type_is_self(ty, &role.declaration),
+        CoreType::Projection(member) => {
+            resolved_type_is_self_projection(ty, &role.declaration, &role.members[member])
+        }
+        CoreType::Applied {
+            role: applied,
+            argument,
+        } => resolved_type_is_unary_application(ty, &roles[applied].declaration, |inner| {
+            core_type_matches(inner, *argument, role, roles)
+        }),
+    }
+}
+
+/// Whether `bound` is `expected` written inside the declaration of `role`.
+fn core_bound_matches(
+    bound: &ResolvedNamedType,
+    expected: &CoreBound,
+    role: &CoreRoleEntities,
+    roles: &CoreEntities,
+) -> bool {
+    let bound_role = &roles[expected.role];
+    if reference_exact_target(&bound.reference) != Some(&bound_role.declaration)
         || bound.arguments.len() != 1
     {
         return false;
@@ -2896,8 +2632,8 @@ fn resolved_iterator_bound_matches(
     let ResolvedTypeArgument::AssociatedType { member, value } = &bound.arguments[0] else {
         return false;
     };
-    member.declaration.as_ref() == Some(&iterator.item)
-        && resolved_type_is_self_projection(value, &iterable.declaration, &iterable.item)
+    member.declaration.as_ref() == Some(&bound_role.members[expected.member])
+        && core_type_matches(value, expected.value, role, roles)
 }
 
 fn resolved_type_is_exact(ty: &ResolvedType, identity: &EntityId) -> bool {
@@ -2987,6 +2723,25 @@ struct BodyResolver<'state> {
     owner: OwnerKey,
 }
 
+/// What a frame of body resolution changes for the code resolved in it,
+/// besides the scopes that code pushes.
+#[derive(Default)]
+struct Frame {
+    /// The owner of the bindings declared in the frame.
+    owner: Option<OwnerKey>,
+    /// What `Self` names in the frame.
+    self_type: Option<EntityId>,
+}
+
+impl Frame {
+    fn owned_by(owner: OwnerKey) -> Self {
+        Self {
+            owner: Some(owner),
+            self_type: None,
+        }
+    }
+}
+
 impl<'state> BodyResolver<'state> {
     fn new(state: &'state mut ResolverState, module: ModuleRef, source: SourceRef) -> Self {
         let owner = OwnerKey {
@@ -3013,153 +2768,140 @@ impl<'state> BodyResolver<'state> {
         }
     }
 
+    /// Runs `body` in `frame`. Afterwards the owner, `Self` and every scope
+    /// are as they were before, whether or not `body` succeeded.
+    fn in_frame<T>(&mut self, frame: Frame, body: impl FnOnce(&mut Self) -> T) -> T {
+        let depths = (
+            self.type_scopes.len(),
+            self.effect_scopes.len(),
+            self.value_scopes.len(),
+        );
+        let owner = frame
+            .owner
+            .map(|owner| std::mem::replace(&mut self.owner, owner));
+        let self_type = frame
+            .self_type
+            .map(|self_type| (self.self_entity.replace(self_type), self.self_target.take()));
+        let result = body(self);
+        self.type_scopes.truncate(depths.0);
+        self.effect_scopes.truncate(depths.1);
+        self.value_scopes.truncate(depths.2);
+        if let Some(owner) = owner {
+            self.owner = owner;
+        }
+        if let Some((entity, target)) = self_type {
+            self.self_entity = entity;
+            self.self_target = target;
+        }
+        result
+    }
+
     fn resolve_declaration(
         &mut self,
         declaration: &Declaration,
+        skeleton: &DeclarationSkeleton,
     ) -> Result<ResolvedDeclaration, ProjectDiagnostic> {
-        let entity =
-            declaration_entity(&self.module, &self.source, declaration).map(|value| value.0);
-        let public = match &declaration.kind {
-            DeclarationKind::Function(declared) => declared.visibility.is_some(),
-            DeclarationKind::Struct(declared) => declared.visibility.is_some(),
-            DeclarationKind::Enum(declared) => declared.visibility.is_some(),
-            DeclarationKind::Trait(declared) => declared.visibility.is_some(),
-            DeclarationKind::Effect(declared) => declared.visibility.is_some(),
-            DeclarationKind::EffectAlias(declared) => declared.visibility.is_some(),
-            DeclarationKind::Extern(declared) => declared.visibility.is_some(),
-            DeclarationKind::TypeAlias(declared) => declared.visibility.is_some(),
-            DeclarationKind::Const(declared) => declared.visibility.is_some(),
-            DeclarationKind::Module(declared) => declared.visibility.is_some(),
-            DeclarationKind::InherentImpl(_) | DeclarationKind::TraitImpl(_) => false,
+        let self_frame = || Frame {
+            owner: None,
+            self_type: skeleton.self_type.clone(),
+        };
+        let impl_frame = || Frame {
+            owner: Some(skeleton.owner.clone()),
+            self_type: skeleton.self_type.clone(),
         };
         let kind = match &declaration.kind {
-            DeclarationKind::Function(declared) => {
-                let id = entity.as_ref().expect("function declaration is indexed");
-                ResolvedDeclarationKind::Function(self.resolve_function(&declared.item, id)?)
-            }
-            DeclarationKind::Struct(declared) => {
-                let id = entity.as_ref().expect("struct declaration is indexed");
-                let previous_self = self.self_entity.replace(self.self_id_for_entity(id));
-                let type_parameters = self.push_type_parameters(
-                    &declared.item.type_parameters,
-                    owner_key_from_entity(id),
-                )?;
-                let owner = owner_key_from_entity(id);
+            DeclarationKind::Function(declared) => ResolvedDeclarationKind::Function(
+                self.resolve_function(&declared.item, skeleton.identity())?,
+            ),
+            DeclarationKind::Struct(declared) => self.in_frame(self_frame(), |this| {
+                let type_parameters = this
+                    .push_type_parameters(&declared.item.type_parameters, skeleton.owner.clone())?;
                 let mut fields = Vec::new();
-                for field in &declared.item.fields {
-                    let identity = source_id(
-                        &self.module,
-                        &self.source,
-                        field.name.span,
-                        Namespace::Member,
-                        EntityKind::Field,
-                        &field.name.text,
-                        Some(owner.clone()),
-                    );
+                for (field, identity) in declared.item.fields.iter().zip(&skeleton.members) {
                     fields.push(ResolvedField {
-                        identity,
+                        identity: identity.clone(),
                         public: field.visibility.is_some(),
-                        ty: self.resolve_type(&field.ty)?,
+                        ty: this.resolve_type(&field.ty)?,
                     });
                 }
-                self.type_scopes.pop();
-                self.self_entity = previous_self;
-                ResolvedDeclarationKind::Struct {
+                Ok(ResolvedDeclarationKind::Struct {
                     type_parameters,
                     fields,
-                }
-            }
-            DeclarationKind::Enum(declared) => {
-                let id = entity.as_ref().expect("enum declaration is indexed");
-                let previous_self = self.self_entity.replace(self.self_id_for_entity(id));
-                let type_parameters = self.push_type_parameters(
-                    &declared.item.type_parameters,
-                    owner_key_from_entity(id),
-                )?;
-                let owner = owner_key_from_entity(id);
+                })
+            })?,
+            DeclarationKind::Enum(declared) => self.in_frame(self_frame(), |this| {
+                let type_parameters = this
+                    .push_type_parameters(&declared.item.type_parameters, skeleton.owner.clone())?;
                 let mut variants = Vec::new();
-                for variant in &declared.item.variants {
-                    let identity = source_id(
-                        &self.module,
-                        &self.source,
-                        variant.name.span,
-                        Namespace::Value,
-                        EntityKind::EnumConstructor,
-                        &variant.name.text,
-                        Some(owner.clone()),
-                    );
-                    let variant_owner = owner_key_from_entity(&identity);
+                let declared_variants = declared
+                    .item
+                    .variants
+                    .iter()
+                    .zip(&skeleton.members)
+                    .zip(&skeleton.variant_fields);
+                for ((variant, identity), field_identities) in declared_variants {
                     let fields = match &variant.fields {
                         VariantFields::Unit => ResolvedVariantFields::Unit,
                         VariantFields::Positional(fields) => ResolvedVariantFields::Positional(
                             fields
                                 .iter()
-                                .map(|field| self.resolve_type(field))
+                                .map(|field| this.resolve_type(field))
                                 .collect::<Result<Vec<_>, _>>()?,
                         ),
                         VariantFields::Named(fields) => {
                             let mut resolved = Vec::new();
-                            for field in fields {
+                            for (field, identity) in fields.iter().zip(field_identities) {
                                 resolved.push(ResolvedNamedField {
-                                    identity: source_id(
-                                        &self.module,
-                                        &self.source,
-                                        field.name.span,
-                                        Namespace::Member,
-                                        EntityKind::Field,
-                                        &field.name.text,
-                                        Some(variant_owner.clone()),
-                                    ),
-                                    ty: self.resolve_type(&field.ty)?,
+                                    identity: identity.clone(),
+                                    ty: this.resolve_type(&field.ty)?,
                                 });
                             }
                             ResolvedVariantFields::Named(resolved)
                         }
                     };
-                    variants.push(ResolvedVariant { identity, fields });
+                    variants.push(ResolvedVariant {
+                        identity: identity.clone(),
+                        fields,
+                    });
                 }
-                self.type_scopes.pop();
-                self.self_entity = previous_self;
-                ResolvedDeclarationKind::Enum {
+                Ok(ResolvedDeclarationKind::Enum {
                     type_parameters,
                     variants,
-                }
-            }
+                })
+            })?,
             DeclarationKind::InherentImpl(implementation) => {
-                ResolvedDeclarationKind::InherentImpl(self.resolve_impl(
-                    declaration.span,
-                    EntityKind::InherentImpl,
-                    &implementation.type_parameters,
-                    &implementation.target,
-                    &implementation.members,
-                )?)
+                self.in_frame(impl_frame(), |this| {
+                    this.type_scopes.push(skeleton.associated_types());
+                    let type_parameters = this.push_type_parameters(
+                        &implementation.type_parameters,
+                        skeleton.owner.clone(),
+                    )?;
+                    let target = this.resolve_named_type(&implementation.target)?;
+                    this.self_target = Some(target.clone());
+                    let members = this.resolve_impl_members(&implementation.members, skeleton)?;
+                    Ok(ResolvedDeclarationKind::InherentImpl(ResolvedImpl {
+                        type_parameters,
+                        target,
+                        members,
+                    }))
+                })?
             }
-            DeclarationKind::TraitImpl(implementation) => {
-                let owner = self.impl_owner(declaration.span, EntityKind::TraitImpl);
-                let previous_owner = std::mem::replace(&mut self.owner, owner.clone());
-                self.type_scopes
-                    .push(self.impl_associated_type_scope(&implementation.members, &owner));
-                let previous_self = self
-                    .self_entity
-                    .replace(self.self_id_for_impl(declaration.span, EntityKind::TraitImpl));
-                let previous_self_target = self.self_target.take();
-                let type_parameters =
-                    self.push_type_parameters(&implementation.type_parameters, owner.clone())?;
-                let trait_type = self.resolve_named_type(&implementation.trait_type)?;
-                let target = self.resolve_named_type(&implementation.target)?;
-                self.self_target = Some(target.clone());
+            DeclarationKind::TraitImpl(implementation) => self.in_frame(impl_frame(), |this| {
+                this.type_scopes.push(skeleton.associated_types());
+                let type_parameters = this.push_type_parameters(
+                    &implementation.type_parameters,
+                    skeleton.owner.clone(),
+                )?;
+                let trait_type = this.resolve_named_type(&implementation.trait_type)?;
+                let target = this.resolve_named_type(&implementation.target)?;
+                this.self_target = Some(target.clone());
                 let where_clause = implementation
                     .where_clause
                     .as_ref()
-                    .map(|clause| self.resolve_where_clause(clause))
+                    .map(|clause| this.resolve_where_clause(clause))
                     .transpose()?;
-                let members = self.resolve_impl_members(&implementation.members, &owner)?;
-                self.self_entity = previous_self;
-                self.self_target = previous_self_target;
-                self.type_scopes.pop();
-                self.type_scopes.pop();
-                self.owner = previous_owner;
-                ResolvedDeclarationKind::TraitImpl {
+                let members = this.resolve_impl_members(&implementation.members, skeleton)?;
+                Ok(ResolvedDeclarationKind::TraitImpl {
                     implementation: Box::new(ResolvedImpl {
                         type_parameters,
                         target,
@@ -3167,116 +2909,79 @@ impl<'state> BodyResolver<'state> {
                     }),
                     trait_type,
                     where_clause,
-                }
-            }
-            DeclarationKind::Trait(declared) => {
-                let id = entity.as_ref().expect("trait declaration is indexed");
-                let previous_self = self.self_entity.replace(self.self_id_for_entity(id));
-                let owner = owner_key_from_entity(id);
-                self.type_scopes
-                    .push(self.associated_type_scope(&declared.item.members, &owner));
-                let type_parameters =
-                    self.push_type_parameters(&declared.item.type_parameters, owner.clone())?;
+                })
+            })?,
+            DeclarationKind::Trait(declared) => self.in_frame(self_frame(), |this| {
+                this.type_scopes.push(skeleton.associated_types());
+                let type_parameters = this
+                    .push_type_parameters(&declared.item.type_parameters, skeleton.owner.clone())?;
                 let supertraits = declared
                     .item
                     .supertraits
                     .iter()
-                    .map(|bound| self.resolve_named_type(bound))
+                    .map(|bound| this.resolve_named_type(bound))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut members = Vec::new();
-                for member in &declared.item.members {
-                    members.push(self.resolve_trait_member(member, id, &owner)?);
+                for (member, identity) in declared.item.members.iter().zip(&skeleton.members) {
+                    members.push(this.resolve_trait_member(member, identity)?);
                 }
-                self.type_scopes.pop();
-                self.type_scopes.pop();
-                self.self_entity = previous_self;
-                ResolvedDeclarationKind::Trait {
+                Ok(ResolvedDeclarationKind::Trait {
                     type_parameters,
                     supertraits,
                     members,
-                }
-            }
-            DeclarationKind::Effect(declared) => {
-                let id = entity.as_ref().expect("effect declaration is indexed");
-                let type_parameters = self.push_type_parameters(
-                    &declared.item.type_parameters,
-                    owner_key_from_entity(id),
-                )?;
-                let owner = owner_key_from_entity(id);
+                })
+            })?,
+            DeclarationKind::Effect(declared) => self.in_frame(Frame::default(), |this| {
+                let type_parameters = this
+                    .push_type_parameters(&declared.item.type_parameters, skeleton.owner.clone())?;
                 let mut operations = Vec::new();
-                for operation in &declared.item.operations {
-                    let identity = source_id(
-                        &self.module,
-                        &self.source,
-                        operation.name.span,
-                        Namespace::Value,
-                        EntityKind::EffectOperation,
-                        &operation.name.text,
-                        Some(owner.clone()),
-                    );
-                    let (parameters, _) = self.resolve_parameters(
+                for (operation, identity) in declared.item.operations.iter().zip(&skeleton.members)
+                {
+                    let (parameters, _) = this.resolve_parameters(
                         &operation.parameters,
-                        owner_key_from_entity(&identity),
+                        owner_key_from_entity(identity),
                     )?;
                     operations.push(ResolvedEffectOperation {
-                        identity,
+                        identity: identity.clone(),
                         parameters,
-                        return_type: self.resolve_type(&operation.return_type)?,
+                        return_type: this.resolve_type(&operation.return_type)?,
                     });
                 }
-                self.type_scopes.pop();
-                ResolvedDeclarationKind::Effect {
+                Ok(ResolvedDeclarationKind::Effect {
                     type_parameters,
                     operations,
-                }
-            }
-            DeclarationKind::EffectAlias(declared) => {
-                let id = entity
-                    .as_ref()
-                    .expect("effect alias declaration is indexed");
-                let type_parameters = self.push_type_parameters(
-                    &declared.item.type_parameters,
-                    owner_key_from_entity(id),
-                )?;
-                let effects = self.resolve_effect_set(&declared.item.effects)?;
-                self.type_scopes.pop();
-                ResolvedDeclarationKind::EffectAlias {
+                })
+            })?,
+            DeclarationKind::EffectAlias(declared) => self.in_frame(Frame::default(), |this| {
+                let type_parameters = this
+                    .push_type_parameters(&declared.item.type_parameters, skeleton.owner.clone())?;
+                let effects = this.resolve_effect_set(&declared.item.effects)?;
+                Ok(ResolvedDeclarationKind::EffectAlias {
                     type_parameters,
                     effects,
-                }
-            }
+                })
+            })?,
             DeclarationKind::Extern(declared) => match &declared.item {
-                ExternDeclaration::Function(function) => {
-                    let id = entity
-                        .as_ref()
-                        .expect("extern function declaration is indexed");
-                    ResolvedDeclarationKind::ExternFunction(
-                        self.resolve_function_signature(function, id)?,
-                    )
-                }
+                ExternDeclaration::Function(function) => ResolvedDeclarationKind::ExternFunction(
+                    self.resolve_function_signature(function, skeleton.identity())?,
+                ),
                 ExternDeclaration::Type {
                     type_parameters, ..
-                } => {
-                    let id = entity.as_ref().expect("extern type declaration is indexed");
+                } => self.in_frame(Frame::default(), |this| {
                     let type_parameters =
-                        self.push_type_parameters(type_parameters, owner_key_from_entity(id))?;
-                    self.type_scopes.pop();
-                    ResolvedDeclarationKind::ExternType { type_parameters }
-                }
+                        this.push_type_parameters(type_parameters, skeleton.owner.clone())?;
+                    Ok(ResolvedDeclarationKind::ExternType { type_parameters })
+                })?,
             },
-            DeclarationKind::TypeAlias(declared) => {
-                let id = entity.as_ref().expect("type alias declaration is indexed");
-                let type_parameters = self.push_type_parameters(
-                    &declared.item.type_parameters,
-                    owner_key_from_entity(id),
-                )?;
-                let value = self.resolve_type(&declared.item.value)?;
-                self.type_scopes.pop();
-                ResolvedDeclarationKind::TypeAlias {
+            DeclarationKind::TypeAlias(declared) => self.in_frame(Frame::default(), |this| {
+                let type_parameters = this
+                    .push_type_parameters(&declared.item.type_parameters, skeleton.owner.clone())?;
+                let value = this.resolve_type(&declared.item.value)?;
+                Ok(ResolvedDeclarationKind::TypeAlias {
                     type_parameters,
                     value,
-                }
-            }
+                })
+            })?,
             DeclarationKind::Const(declared) => ResolvedDeclarationKind::Const {
                 annotation: declared
                     .item
@@ -3296,79 +3001,29 @@ impl<'state> BodyResolver<'state> {
                 source: self.source.clone(),
                 span: declaration.span,
             },
-            identity: entity,
-            public,
+            identity: skeleton.identity.clone(),
+            public: skeleton.public,
             kind,
-        })
-    }
-
-    fn resolve_impl(
-        &mut self,
-        span: Span,
-        kind: EntityKind,
-        parameters: &[TypeParameter],
-        target: &NamedType,
-        members: &[ImplMember],
-    ) -> Result<ResolvedImpl, ProjectDiagnostic> {
-        let owner = self.impl_owner(span, kind);
-        let previous_owner = std::mem::replace(&mut self.owner, owner.clone());
-        self.type_scopes
-            .push(self.impl_associated_type_scope(members, &owner));
-        let previous_self = self.self_entity.replace(self.self_id_for_impl(span, kind));
-        let previous_self_target = self.self_target.take();
-        let type_parameters = self.push_type_parameters(parameters, owner.clone())?;
-        let target = self.resolve_named_type(target)?;
-        self.self_target = Some(target.clone());
-        let members = self.resolve_impl_members(members, &owner)?;
-        self.self_entity = previous_self;
-        self.self_target = previous_self_target;
-        self.type_scopes.pop();
-        self.type_scopes.pop();
-        self.owner = previous_owner;
-        Ok(ResolvedImpl {
-            type_parameters,
-            target,
-            members,
         })
     }
 
     fn resolve_impl_members(
         &mut self,
         members: &[ImplMember],
-        owner: &OwnerKey,
+        skeleton: &DeclarationSkeleton,
     ) -> Result<Vec<ResolvedImplMember>, ProjectDiagnostic> {
         let mut resolved = Vec::new();
-        for member in members {
-            let (identity, kind) = match &member.kind {
+        for (member, identity) in members.iter().zip(&skeleton.members) {
+            let kind = match &member.kind {
                 ImplMemberKind::Function(function) => {
-                    let identity = source_id(
-                        &self.module,
-                        &self.source,
-                        function.signature.name.span,
-                        Namespace::Value,
-                        EntityKind::Method,
-                        &function.signature.name.text,
-                        Some(owner.clone()),
-                    );
-                    let function = self.resolve_function(function, &identity)?;
-                    (identity, ResolvedImplMemberKind::Function(function))
+                    ResolvedImplMemberKind::Function(self.resolve_function(function, identity)?)
                 }
                 ImplMemberKind::AssociatedType(associated) => {
-                    let identity = source_id(
-                        &self.module,
-                        &self.source,
-                        associated.name.span,
-                        Namespace::Type,
-                        EntityKind::AssociatedType,
-                        &associated.name.text,
-                        Some(owner.clone()),
-                    );
-                    let value = self.resolve_type(&associated.value)?;
-                    (identity, ResolvedImplMemberKind::AssociatedType(value))
+                    ResolvedImplMemberKind::AssociatedType(self.resolve_type(&associated.value)?)
                 }
             };
             resolved.push(ResolvedImplMember {
-                identity,
+                identity: identity.clone(),
                 public: member.visibility.is_some(),
                 kind,
             });
@@ -3399,65 +3054,16 @@ impl<'state> BodyResolver<'state> {
         })
     }
 
-    fn impl_associated_type_scope(
-        &self,
-        members: &[ImplMember],
-        owner: &OwnerKey,
-    ) -> BTreeMap<String, EntityId> {
-        members
-            .iter()
-            .filter_map(|member| match &member.kind {
-                ImplMemberKind::AssociatedType(associated) => Some((
-                    associated.name.text.clone(),
-                    source_id(
-                        &self.module,
-                        &self.source,
-                        associated.name.span,
-                        Namespace::Type,
-                        EntityKind::AssociatedType,
-                        &associated.name.text,
-                        Some(owner.clone()),
-                    ),
-                )),
-                ImplMemberKind::Function(_) => None,
-            })
-            .collect()
-    }
-
     fn resolve_trait_member(
         &mut self,
         member: &TraitMember,
-        trait_id: &EntityId,
-        owner: &OwnerKey,
+        identity: &EntityId,
     ) -> Result<ResolvedTraitMember, ProjectDiagnostic> {
-        match &member.kind {
-            TraitMemberKind::Method(method) => {
-                let identity = source_id(
-                    &self.module,
-                    &self.source,
-                    method.name.span,
-                    Namespace::Value,
-                    EntityKind::Method,
-                    &method.name.text,
-                    Some(owner.clone()),
-                );
-                Ok(ResolvedTraitMember {
-                    identity: identity.clone(),
-                    kind: ResolvedTraitMemberKind::Method(Box::new(
-                        self.resolve_function_signature(method, &identity)?,
-                    )),
-                })
-            }
+        let kind = match &member.kind {
+            TraitMemberKind::Method(method) => ResolvedTraitMemberKind::Method(Box::new(
+                self.resolve_function_signature(method, identity)?,
+            )),
             TraitMemberKind::AssociatedType(associated) => {
-                let identity = source_id(
-                    &self.module,
-                    &self.source,
-                    associated.name.span,
-                    Namespace::Type,
-                    EntityKind::AssociatedType,
-                    &associated.name.text,
-                    Some(owner.clone()),
-                );
                 let bounds = associated
                     .bounds
                     .iter()
@@ -3468,44 +3074,13 @@ impl<'state> BodyResolver<'state> {
                     .as_ref()
                     .map(|default| self.resolve_type(default))
                     .transpose()?;
-                debug_assert_eq!(
-                    self.state
-                        .entities
-                        .get(&identity)
-                        .and_then(|entity| entity.owner.as_ref()),
-                    Some(trait_id)
-                );
-                Ok(ResolvedTraitMember {
-                    identity,
-                    kind: ResolvedTraitMemberKind::AssociatedType { bounds, default },
-                })
+                ResolvedTraitMemberKind::AssociatedType { bounds, default }
             }
-        }
-    }
-
-    fn associated_type_scope(
-        &self,
-        members: &[TraitMember],
-        owner: &OwnerKey,
-    ) -> BTreeMap<String, EntityId> {
-        members
-            .iter()
-            .filter_map(|member| match &member.kind {
-                TraitMemberKind::AssociatedType(associated) => Some((
-                    associated.name.text.clone(),
-                    source_id(
-                        &self.module,
-                        &self.source,
-                        associated.name.span,
-                        Namespace::Type,
-                        EntityKind::AssociatedType,
-                        &associated.name.text,
-                        Some(owner.clone()),
-                    ),
-                )),
-                TraitMemberKind::Method(_) => None,
-            })
-            .collect()
+        };
+        Ok(ResolvedTraitMember {
+            identity: identity.clone(),
+            kind,
+        })
     }
 
     fn resolve_function(
@@ -3514,38 +3089,36 @@ impl<'state> BodyResolver<'state> {
         identity: &EntityId,
     ) -> Result<ResolvedFunction, ProjectDiagnostic> {
         let owner = owner_key_from_entity(identity);
-        let previous_owner = std::mem::replace(&mut self.owner, owner.clone());
-        let signature = &function.signature;
-        let (type_parameters, effect_parameters) = self.push_callable_parameters(
-            &signature.type_parameters,
-            &signature.effect_parameters,
-            owner.clone(),
-        )?;
-        let (parameters, value_scope) = self.resolve_parameters(&signature.parameters, owner)?;
-        let return_type = signature
-            .return_type
-            .as_ref()
-            .map(|return_type| self.resolve_type(return_type))
-            .transpose()?;
-        let effects = signature
-            .effects
-            .as_ref()
-            .map(|effects| self.resolve_effect_set(effects))
-            .transpose()?;
-        self.value_scopes.push(value_scope);
-        let body = self.resolve_block(&function.body)?;
-        self.value_scopes.pop();
-        self.type_scopes.pop();
-        self.effect_scopes.pop();
-        self.owner = previous_owner;
-        Ok(ResolvedFunction {
-            type_parameters,
-            effect_parameters,
-            parameters,
-            return_borrow: borrow_of(signature.return_borrow.as_ref()),
-            return_type,
-            effects,
-            body,
+        self.in_frame(Frame::owned_by(owner.clone()), |this| {
+            let signature = &function.signature;
+            let (type_parameters, effect_parameters) = this.push_callable_parameters(
+                &signature.type_parameters,
+                &signature.effect_parameters,
+                owner.clone(),
+            )?;
+            let (parameters, value_scope) =
+                this.resolve_parameters(&signature.parameters, owner)?;
+            let return_type = signature
+                .return_type
+                .as_ref()
+                .map(|return_type| this.resolve_type(return_type))
+                .transpose()?;
+            let effects = signature
+                .effects
+                .as_ref()
+                .map(|effects| this.resolve_effect_set(effects))
+                .transpose()?;
+            this.value_scopes.push(value_scope);
+            let body = this.resolve_block(&function.body)?;
+            Ok(ResolvedFunction {
+                type_parameters,
+                effect_parameters,
+                parameters,
+                return_borrow: borrow_of(signature.return_borrow.as_ref()),
+                return_type,
+                effects,
+                body,
+            })
         })
     }
 
@@ -3555,37 +3128,37 @@ impl<'state> BodyResolver<'state> {
         identity: &EntityId,
     ) -> Result<ResolvedFunctionSignature, ProjectDiagnostic> {
         let owner = owner_key_from_entity(identity);
-        let previous_owner = std::mem::replace(&mut self.owner, owner.clone());
-        let (type_parameters, effect_parameters) = self.push_callable_parameters(
-            &function.type_parameters,
-            &function.effect_parameters,
-            owner.clone(),
-        )?;
-        let (parameters, _) = self.resolve_parameters(&function.parameters, owner)?;
-        let return_type = function
-            .return_type
-            .as_ref()
-            .map(|return_type| self.resolve_type(return_type))
-            .transpose()?;
-        let effects = function
-            .effects
-            .as_ref()
-            .map(|effects| self.resolve_effect_set(effects))
-            .transpose()?;
-        self.type_scopes.pop();
-        self.effect_scopes.pop();
-        self.owner = previous_owner;
-        Ok(ResolvedFunctionSignature {
-            identity: identity.clone(),
-            type_parameters,
-            effect_parameters,
-            parameters,
-            return_borrow: borrow_of(function.return_borrow.as_ref()),
-            return_type,
-            effects,
+        self.in_frame(Frame::owned_by(owner.clone()), |this| {
+            let (type_parameters, effect_parameters) = this.push_callable_parameters(
+                &function.type_parameters,
+                &function.effect_parameters,
+                owner.clone(),
+            )?;
+            let (parameters, _) = this.resolve_parameters(&function.parameters, owner)?;
+            let return_type = function
+                .return_type
+                .as_ref()
+                .map(|return_type| this.resolve_type(return_type))
+                .transpose()?;
+            let effects = function
+                .effects
+                .as_ref()
+                .map(|effects| this.resolve_effect_set(effects))
+                .transpose()?;
+            Ok(ResolvedFunctionSignature {
+                identity: identity.clone(),
+                type_parameters,
+                effect_parameters,
+                parameters,
+                return_borrow: borrow_of(function.return_borrow.as_ref()),
+                return_type,
+                effects,
+            })
         })
     }
 
+    /// Pushes an effect scope and a type scope with the callable's generic
+    /// parameters, which the caller's frame drops.
     fn push_callable_parameters(
         &mut self,
         type_parameters: &[TypeParameter],
@@ -3604,10 +3177,6 @@ impl<'state> BodyResolver<'state> {
             }
         };
         if let Some(diagnostic) = first_stage_diagnostic(diagnostics) {
-            if type_parameters.is_some() {
-                self.type_scopes.pop();
-            }
-            self.effect_scopes.pop();
             return Err(diagnostic);
         }
         Ok((
@@ -3616,6 +3185,7 @@ impl<'state> BodyResolver<'state> {
         ))
     }
 
+    /// Pushes a type scope with `parameters`, which the caller's frame drops.
     fn push_type_parameters(
         &mut self,
         parameters: &[TypeParameter],
@@ -3714,7 +3284,6 @@ impl<'state> BodyResolver<'state> {
             });
         }
         if let Some(diagnostic) = first_stage_diagnostic(diagnostics) {
-            self.type_scopes.pop();
             return Err(diagnostic);
         }
         Ok(resolved)
@@ -3845,40 +3414,6 @@ impl<'state> BodyResolver<'state> {
         );
     }
 
-    fn self_id_for_entity(&self, owner: &EntityId) -> EntityId {
-        source_id(
-            &self.module,
-            &self.source,
-            owner_site_span(owner),
-            Namespace::Type,
-            EntityKind::SelfType,
-            "Self",
-            Some(owner_key_from_entity(owner)),
-        )
-    }
-
-    fn self_id_for_impl(&self, span: Span, kind: EntityKind) -> EntityId {
-        source_id(
-            &self.module,
-            &self.source,
-            span,
-            Namespace::Type,
-            EntityKind::SelfType,
-            "Self",
-            Some(self.impl_owner(span, kind)),
-        )
-    }
-
-    fn impl_owner(&self, span: Span, kind: EntityKind) -> OwnerKey {
-        OwnerKey {
-            module: self.module.clone(),
-            source: self.source.clone(),
-            span,
-            kind,
-            name: "impl".to_owned(),
-        }
-    }
-
     fn origin(&self, span: Span) -> OriginRef {
         OriginRef {
             library: self.module.library(),
@@ -3896,7 +3431,7 @@ impl<'state> BodyResolver<'state> {
     }
 }
 
-fn entity_origin(entity: &EntityId) -> Option<OriginRef> {
+pub(crate) fn entity_origin(entity: &EntityId) -> Option<OriginRef> {
     match &entity.site {
         EntitySite::Source(origin) => Some(origin.clone()),
         EntitySite::Language | EntitySite::Module(_) => None,
@@ -3949,8 +3484,11 @@ struct BodyLookupOutcome {
     missing_self_type: bool,
 }
 
-#[derive(Clone, Copy)]
+/// What a path, or one segment of it, must name.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExpectedName {
+    /// A module or a type whose members the next segment selects.
+    Container,
     Type,
     Value,
     Effect,
@@ -3960,112 +3498,115 @@ enum ExpectedName {
     MethodReceiver,
 }
 
+/// What one kind of expected name accepts.
+struct NameProfile {
+    /// The namespace an unresolved name is reported in.
+    namespace: NameNamespace,
+    /// The namespaces a path's first segment is looked up in among the
+    /// local bindings.
+    roots: &'static [Namespace],
+    /// Whether a module is accepted.
+    modules: bool,
+    /// Whether an exact entity is accepted.
+    exact: fn(&EntityId) -> bool,
+    /// The namespace of the member selections accepted, which a selection
+    /// whose member is not known yet is also given.
+    selection: Option<Namespace>,
+}
+
 impl ExpectedName {
-    fn namespace(self) -> NameNamespace {
-        match self {
-            Self::Type => NameNamespace::Type,
-            Self::Effect | Self::EffectApplication => NameNamespace::Effect,
-            Self::Value | Self::Construct | Self::PatternConstructor | Self::MethodReceiver => {
-                NameNamespace::Value
-            }
-        }
-    }
-
-    fn accepts_exact(self, entity: &EntityId) -> bool {
-        match self {
-            Self::Type => entity.namespace == Namespace::Type && entity.kind != EntityKind::Module,
-            Self::Value => entity.namespace == Namespace::Value,
-            Self::Effect => entity.namespace == Namespace::Effect,
-            Self::EffectApplication => {
-                entity.namespace == Namespace::Effect
-                    || entity.kind == EntityKind::Method
-                        && entity
-                            .owner
-                            .as_ref()
-                            .is_some_and(|owner| owner.kind == EntityKind::Trait)
-            }
-            Self::Construct => matches!(
-                entity.kind,
-                EntityKind::Struct | EntityKind::EnumConstructor
-            ),
-            Self::PatternConstructor => matches!(entity.kind, EntityKind::EnumConstructor),
-            Self::MethodReceiver => {
-                matches!(entity.namespace, Namespace::Value | Namespace::Effect)
-            }
-        }
-    }
-
-    fn accepts_selection_namespace(self, namespace: Namespace) -> bool {
-        match self {
-            Self::Type => namespace == Namespace::Type,
-            Self::Value | Self::MethodReceiver => namespace == Namespace::Value,
-            Self::Effect | Self::EffectApplication | Self::Construct | Self::PatternConstructor => {
-                false
-            }
-        }
-    }
-
-    fn root_namespaces(self) -> &'static [Namespace] {
-        match self {
-            Self::Type => &[Namespace::Type],
-            Self::Value => &[Namespace::Value],
-            Self::Effect => &[Namespace::Effect],
-            Self::EffectApplication => &[Namespace::Effect, Namespace::Type],
-            Self::Construct => &[Namespace::Type, Namespace::Value],
-            Self::PatternConstructor => &[Namespace::Value],
-            Self::MethodReceiver => &[Namespace::Value, Namespace::Effect],
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PathRequirement {
-    Container,
-    Terminal(ExpectedName),
-}
-
-impl PathRequirement {
-    fn at(segment_index: usize, segment_count: usize, expected: ExpectedName) -> Self {
-        if segment_index + 1 == segment_count {
-            Self::Terminal(expected)
+    /// What segment `index` of a path of `count` segments that must name
+    /// `self` must name.
+    fn at(self, index: usize, count: usize) -> Self {
+        if index + 1 == count {
+            self
         } else {
             Self::Container
         }
     }
 
-    fn accepts_exact(self, entity: &EntityId) -> bool {
+    fn profile(self) -> NameProfile {
         match self {
-            Self::Container => entity.kind == EntityKind::Module || is_selection_base(entity),
-            Self::Terminal(expected) => expected.accepts_exact(entity),
+            Self::Container => NameProfile {
+                namespace: NameNamespace::Type,
+                roots: &[Namespace::Type],
+                modules: true,
+                exact: |entity| entity.kind == EntityKind::Module || is_selection_base(entity),
+                selection: Some(Namespace::Type),
+            },
+            Self::Type => NameProfile {
+                namespace: NameNamespace::Type,
+                roots: &[Namespace::Type],
+                modules: false,
+                exact: |entity| {
+                    entity.namespace == Namespace::Type && entity.kind != EntityKind::Module
+                },
+                selection: Some(Namespace::Type),
+            },
+            Self::Value => NameProfile {
+                namespace: NameNamespace::Value,
+                roots: &[Namespace::Value],
+                modules: false,
+                exact: |entity| entity.namespace == Namespace::Value,
+                selection: Some(Namespace::Value),
+            },
+            Self::Effect => NameProfile {
+                namespace: NameNamespace::Effect,
+                roots: &[Namespace::Effect],
+                modules: false,
+                exact: |entity| entity.namespace == Namespace::Effect,
+                selection: None,
+            },
+            Self::EffectApplication => NameProfile {
+                namespace: NameNamespace::Effect,
+                roots: &[Namespace::Effect, Namespace::Type],
+                modules: false,
+                exact: |entity| {
+                    entity.namespace == Namespace::Effect
+                        || entity.kind == EntityKind::Method
+                            && entity
+                                .owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.kind == EntityKind::Trait)
+                },
+                selection: None,
+            },
+            Self::Construct => NameProfile {
+                namespace: NameNamespace::Value,
+                roots: &[Namespace::Type, Namespace::Value],
+                modules: false,
+                exact: |entity| {
+                    matches!(
+                        entity.kind,
+                        EntityKind::Struct | EntityKind::EnumConstructor
+                    )
+                },
+                selection: None,
+            },
+            Self::PatternConstructor => NameProfile {
+                namespace: NameNamespace::Value,
+                roots: &[Namespace::Value],
+                modules: false,
+                exact: |entity| entity.kind == EntityKind::EnumConstructor,
+                selection: None,
+            },
+            Self::MethodReceiver => NameProfile {
+                namespace: NameNamespace::Value,
+                roots: &[Namespace::Value, Namespace::Effect],
+                modules: false,
+                exact: |entity| matches!(entity.namespace, Namespace::Value | Namespace::Effect),
+                selection: Some(Namespace::Value),
+            },
         }
     }
+}
 
-    fn accepts_selection(self, namespace: Namespace) -> bool {
-        match self {
-            Self::Container => namespace == Namespace::Type,
-            Self::Terminal(expected) => expected.accepts_selection_namespace(namespace),
-        }
-    }
-
-    fn pending_namespace(self) -> Option<Namespace> {
-        match self {
-            Self::Container | Self::Terminal(ExpectedName::Type) => Some(Namespace::Type),
-            Self::Terminal(ExpectedName::Value | ExpectedName::MethodReceiver) => {
-                Some(Namespace::Value)
-            }
-            Self::Terminal(
-                ExpectedName::Effect
-                | ExpectedName::EffectApplication
-                | ExpectedName::Construct
-                | ExpectedName::PatternConstructor,
-            ) => None,
-        }
-    }
-
-    fn root_namespaces(self) -> &'static [Namespace] {
-        match self {
-            Self::Container => &[Namespace::Type],
-            Self::Terminal(expected) => expected.root_namespaces(),
+impl NameProfile {
+    fn accepts(&self, candidate: &PathCandidate) -> bool {
+        match candidate {
+            PathCandidate::Module(_) => self.modules,
+            PathCandidate::Exact(entity) => (self.exact)(entity),
+            PathCandidate::Selection { namespace, .. } => self.selection == Some(*namespace),
         }
     }
 }
@@ -4278,7 +3819,7 @@ impl BodyResolver<'_> {
                 }
             } else {
                 ProjectDiagnosticKind::UnresolvedName {
-                    namespace: expected.namespace(),
+                    namespace: expected.profile().namespace,
                     name,
                 }
             };
@@ -4341,45 +3882,25 @@ impl BodyResolver<'_> {
     }
 
     fn lookup_body_path(&self, path: &Path, expected: ExpectedName) -> BodyLookupOutcome {
-        let Some(first) = path.segments.first() else {
-            return BodyLookupOutcome {
-                invalid: Some(ProjectDiagnosticKind::InvalidPath),
-                ..BodyLookupOutcome::default()
-            };
-        };
-        let qualified = path.segments.len() > 1;
-        let first_requirement = PathRequirement::at(0, path.segments.len(), expected);
         let mut outcome = BodyLookupOutcome::default();
-        let mut candidates;
-        let mut index;
-        match first {
-            PathSegment::Super(_) => {
-                let mut base = self.module.clone();
-                index = 0;
-                while matches!(path.segments.get(index), Some(PathSegment::Super(_))) {
-                    let Some(parent) = base.parent() else {
-                        outcome.invalid = Some(ProjectDiagnosticKind::PathEscapesRoot);
-                        return outcome;
-                    };
-                    base = parent;
-                    index += 1;
-                }
-                candidates = vec![PathCandidate::Module(base)];
+        let (mut candidates, mut index) = match path_start(&self.module, path) {
+            None => {
+                outcome.invalid = Some(ProjectDiagnosticKind::InvalidPath);
+                return outcome;
             }
-            PathSegment::Identifier(identifier) if qualified && identifier.text == "root" => {
-                candidates = vec![PathCandidate::Module(ModuleRef::root(
-                    self.module.library(),
-                ))];
-                index = 1;
+            Some(PathStart::EscapesRoot) => {
+                outcome.invalid = Some(ProjectDiagnosticKind::PathEscapesRoot);
+                return outcome;
             }
-            PathSegment::Identifier(identifier) if qualified && identifier.text == "self" => {
-                candidates = vec![PathCandidate::Module(self.module.clone())];
-                index = 1;
+            Some(PathStart::Module { module, index }) => {
+                (vec![PathCandidate::Module(module)], index)
             }
-            PathSegment::Identifier(identifier) => {
+            Some(PathStart::Name(identifier)) => {
+                let qualified = path.segments.len() > 1;
+                let first = expected.at(0, path.segments.len()).profile();
                 let mut names =
                     self.lookup_module_name_for_body(&self.module, &identifier.text, true);
-                for namespace in first_requirement.root_namespaces() {
+                for namespace in first.roots {
                     let binding = match namespace {
                         Namespace::Type => self.lookup_type_binding(&identifier.text),
                         Namespace::Value => self.lookup_value_binding(&identifier.text),
@@ -4397,9 +3918,7 @@ impl BodyResolver<'_> {
                     }
                 }
                 let self_candidate = if identifier.text == "Self"
-                    && first_requirement
-                        .root_namespaces()
-                        .contains(&Namespace::Type)
+                    && first.roots.contains(&Namespace::Type)
                 {
                     names
                         .candidates
@@ -4409,12 +3928,11 @@ impl BodyResolver<'_> {
                         .retain(|entity| entity.namespace != Namespace::Type);
                     match &self.self_entity {
                         Some(identity) => {
-                            let candidate =
-                                if qualified || matches!(expected, ExpectedName::Construct) {
-                                    self.self_lookup_candidate(identity)
-                                } else {
-                                    PathCandidate::Exact(identity.clone())
-                                };
+                            let candidate = if qualified || expected == ExpectedName::Construct {
+                                self.self_lookup_candidate(identity)
+                            } else {
+                                PathCandidate::Exact(identity.clone())
+                            };
                             push_candidate(&mut names.candidates, candidate.clone());
                             Some((
                                 candidate,
@@ -4433,14 +3951,12 @@ impl BodyResolver<'_> {
                 } else {
                     None
                 };
-                candidates = names
+                let candidates = names
                     .candidates
                     .into_iter()
                     .map(|candidate| self.normalize_type_dependent_candidate(candidate, identifier))
-                    .filter(|candidate| {
-                        self.candidate_matches_requirement(candidate, first_requirement)
-                    })
-                    .collect();
+                    .filter(|candidate| first.accepts(candidate))
+                    .collect::<Vec<_>>();
                 if let Some((candidate, reference)) = self_candidate
                     && candidates.contains(&candidate)
                 {
@@ -4450,11 +3966,11 @@ impl BodyResolver<'_> {
                     names
                         .inaccessible
                         .into_iter()
-                        .filter(|entity| first_requirement.accepts_exact(entity)),
+                        .filter(|entity| (first.exact)(entity)),
                 );
-                index = 1;
+                (candidates, 1)
             }
-        }
+        };
 
         if index == path.segments.len()
             && matches!(candidates.as_slice(), [PathCandidate::Module(_)])
@@ -4466,8 +3982,11 @@ impl BodyResolver<'_> {
                 outcome.invalid = Some(ProjectDiagnosticKind::InvalidPath);
                 return outcome;
             };
-            let requirement = PathRequirement::at(index, path.segments.len(), expected);
-            let step = self.advance_body_candidates(candidates, identifier, requirement);
+            let step = self.advance_body_candidates(
+                candidates,
+                identifier,
+                expected.at(index, path.segments.len()),
+            );
             candidates = step.candidates;
             outcome.inaccessible.extend(step.inaccessible);
             if candidates.is_empty() {
@@ -4529,17 +4048,23 @@ impl BodyResolver<'_> {
         &self,
         candidates: Vec<PathCandidate>,
         identifier: &Identifier,
-        requirement: PathRequirement,
+        expected: ExpectedName,
     ) -> BodyLookupOutcome {
+        let profile = expected.profile();
         let mut outcome = BodyLookupOutcome::default();
         for candidate in candidates {
             match candidate {
-                PathCandidate::Module(module) => {
+                PathCandidate::Module(module)
+                | PathCandidate::Exact(EntityId {
+                    kind: EntityKind::Module,
+                    module,
+                    ..
+                }) => {
                     let names = self.lookup_module_name_for_body(&module, &identifier.text, false);
                     for candidate in names.candidates {
                         let candidate =
                             self.normalize_type_dependent_candidate(candidate, identifier);
-                        if self.candidate_matches_requirement(&candidate, requirement) {
+                        if profile.accepts(&candidate) {
                             push_candidate(&mut outcome.candidates, candidate);
                         }
                     }
@@ -4547,28 +4072,10 @@ impl BodyResolver<'_> {
                         names
                             .inaccessible
                             .into_iter()
-                            .filter(|entity| requirement.accepts_exact(entity)),
+                            .filter(|entity| (profile.exact)(entity)),
                     );
                 }
                 PathCandidate::Exact(base) => {
-                    if base.kind == EntityKind::Module {
-                        let names =
-                            self.lookup_module_name_for_body(&base.module, &identifier.text, false);
-                        for candidate in names.candidates {
-                            let candidate =
-                                self.normalize_type_dependent_candidate(candidate, identifier);
-                            if self.candidate_matches_requirement(&candidate, requirement) {
-                                push_candidate(&mut outcome.candidates, candidate);
-                            }
-                        }
-                        outcome.inaccessible.extend(
-                            names
-                                .inaccessible
-                                .into_iter()
-                                .filter(|entity| requirement.accepts_exact(entity)),
-                        );
-                        continue;
-                    }
                     let declared_members = self
                         .state
                         .entities
@@ -4583,10 +4090,8 @@ impl BodyResolver<'_> {
                                 PathCandidate::Exact(declaration.clone())
                             }
                             EntityKind::Method
-                                if matches!(
-                                    requirement,
-                                    PathRequirement::Terminal(ExpectedName::EffectApplication)
-                                ) && matches!(base.kind, EntityKind::Trait) =>
+                                if expected == ExpectedName::EffectApplication
+                                    && base.kind == EntityKind::Trait =>
                             {
                                 PathCandidate::Exact(declaration.clone())
                             }
@@ -4604,13 +4109,13 @@ impl BodyResolver<'_> {
                             EntityKind::EffectOperation => continue,
                             _ => continue,
                         };
-                        if !self.candidate_matches_requirement(&candidate, requirement) {
+                        if !profile.accepts(&candidate) {
                             continue;
                         }
                         matching_member_exists = true;
                         let accessible =
                             self.state.entities.get(&declaration).is_some_and(|entity| {
-                                entity.public || self.module.is_descendant_of(&declaration.module)
+                                is_visible(entity.public, &declaration.module, &self.module)
                             });
                         if accessible {
                             push_candidate(&mut outcome.candidates, candidate);
@@ -4619,7 +4124,7 @@ impl BodyResolver<'_> {
                         }
                     }
                     if !matching_member_exists
-                        && let Some(namespace) = requirement.pending_namespace()
+                        && let Some(namespace) = profile.selection
                         && self.selection_can_be_pending(&base, namespace)
                     {
                         push_candidate(
@@ -4644,7 +4149,7 @@ impl BodyResolver<'_> {
                     if namespace != Namespace::Type {
                         continue;
                     }
-                    let Some(namespace) = requirement.pending_namespace() else {
+                    let Some(namespace) = profile.selection else {
                         continue;
                     };
                     members.push(ResolvedSelection {
@@ -4664,18 +4169,6 @@ impl BodyResolver<'_> {
             }
         }
         outcome
-    }
-
-    fn candidate_matches_requirement(
-        &self,
-        candidate: &PathCandidate,
-        requirement: PathRequirement,
-    ) -> bool {
-        match candidate {
-            PathCandidate::Module(_) => matches!(requirement, PathRequirement::Container),
-            PathCandidate::Exact(entity) => requirement.accepts_exact(entity),
-            PathCandidate::Selection { namespace, .. } => requirement.accepts_selection(*namespace),
-        }
     }
 
     fn selection_can_be_pending(&self, base: &EntityId, namespace: Namespace) -> bool {
@@ -4856,21 +4349,22 @@ impl BodyResolver<'_> {
     }
 
     fn resolve_block(&mut self, block: &Block) -> Result<ResolvedBlock, ProjectDiagnostic> {
-        self.value_scopes.push(BTreeMap::new());
-        let mut statements = Vec::new();
-        for statement in &block.statements {
-            statements.push(self.resolve_statement(statement)?);
-        }
-        let tail = block
-            .tail
-            .as_ref()
-            .map(|tail| self.resolve_expr(tail).map(Box::new))
-            .transpose()?;
-        self.value_scopes.pop();
-        Ok(ResolvedBlock {
-            span: block.span,
-            statements,
-            tail,
+        self.in_frame(Frame::default(), |this| {
+            this.value_scopes.push(BTreeMap::new());
+            let mut statements = Vec::new();
+            for statement in &block.statements {
+                statements.push(this.resolve_statement(statement)?);
+            }
+            let tail = block
+                .tail
+                .as_ref()
+                .map(|tail| this.resolve_expr(tail).map(Box::new))
+                .transpose()?;
+            Ok(ResolvedBlock {
+                span: block.span,
+                statements,
+                tail,
+            })
         })
     }
 
@@ -4879,10 +4373,10 @@ impl BodyResolver<'_> {
         block: &Block,
         bindings: BTreeMap<String, EntityId>,
     ) -> Result<ResolvedBlock, ProjectDiagnostic> {
-        self.value_scopes.push(bindings);
-        let resolved = self.resolve_block(block)?;
-        self.value_scopes.pop();
-        Ok(resolved)
+        self.in_frame(Frame::default(), |this| {
+            this.value_scopes.push(bindings);
+            this.resolve_block(block)
+        })
     }
 
     fn resolve_statement(
@@ -5355,19 +4849,20 @@ impl BodyResolver<'_> {
 
     fn resolve_match_arm(&mut self, arm: &MatchArm) -> Result<ResolvedMatchArm, ProjectDiagnostic> {
         let (pattern, bindings) = self.resolve_or_pattern(&arm.pattern)?;
-        self.value_scopes.push(bindings);
-        let guard = arm
-            .guard
-            .as_ref()
-            .map(|guard| self.resolve_expr(guard))
-            .transpose()?;
-        let body = self.resolve_expr(&arm.body)?;
-        self.value_scopes.pop();
-        Ok(ResolvedMatchArm {
-            span: arm.span,
-            pattern,
-            guard,
-            body,
+        self.in_frame(Frame::default(), |this| {
+            this.value_scopes.push(bindings);
+            let guard = arm
+                .guard
+                .as_ref()
+                .map(|guard| this.resolve_expr(guard))
+                .transpose()?;
+            let body = this.resolve_expr(&arm.body)?;
+            Ok(ResolvedMatchArm {
+                span: arm.span,
+                pattern,
+                guard,
+                body,
+            })
         })
     }
 
@@ -5381,18 +4876,17 @@ impl BodyResolver<'_> {
             kind: EntityKind::Handler,
             name: handler.operation.text.clone(),
         };
-        let previous_owner = std::mem::replace(&mut self.owner, owner.clone());
-        let (parameters, bindings) = self.resolve_parameters(&handler.parameters, owner)?;
-        self.value_scopes.push(bindings);
-        let body = self.resolve_expr(&handler.body)?;
-        self.value_scopes.pop();
-        self.owner = previous_owner;
-        Ok(ResolvedHandler {
-            span: handler.span,
-            effect,
-            operation,
-            parameters,
-            body,
+        self.in_frame(Frame::owned_by(owner.clone()), |this| {
+            let (parameters, bindings) = this.resolve_parameters(&handler.parameters, owner)?;
+            this.value_scopes.push(bindings);
+            let body = this.resolve_expr(&handler.body)?;
+            Ok(ResolvedHandler {
+                span: handler.span,
+                effect,
+                operation,
+                parameters,
+                body,
+            })
         })
     }
 
@@ -5408,28 +4902,27 @@ impl BodyResolver<'_> {
             kind: EntityKind::Closure,
             name: "closure".to_owned(),
         };
-        let previous_owner = std::mem::replace(&mut self.owner, owner.clone());
-        let (parameters, bindings) = self.resolve_parameters(&closure.parameters, owner)?;
-        let return_type = closure
-            .return_type
-            .as_ref()
-            .map(|return_type| self.resolve_type(return_type))
-            .transpose()?;
-        let effects = closure
-            .effects
-            .as_ref()
-            .map(|effects| self.resolve_effect_set(effects))
-            .transpose()?;
-        self.value_scopes.push(bindings);
-        let body = self.resolve_block(&closure.body)?;
-        self.value_scopes.pop();
-        self.owner = previous_owner;
-        Ok(ResolvedClosure {
-            parameters,
-            return_borrow: borrow_of(closure.return_borrow.as_ref()),
-            return_type,
-            effects,
-            body,
+        self.in_frame(Frame::owned_by(owner.clone()), |this| {
+            let (parameters, bindings) = this.resolve_parameters(&closure.parameters, owner)?;
+            let return_type = closure
+                .return_type
+                .as_ref()
+                .map(|return_type| this.resolve_type(return_type))
+                .transpose()?;
+            let effects = closure
+                .effects
+                .as_ref()
+                .map(|effects| this.resolve_effect_set(effects))
+                .transpose()?;
+            this.value_scopes.push(bindings);
+            let body = this.resolve_block(&closure.body)?;
+            Ok(ResolvedClosure {
+                parameters,
+                return_borrow: borrow_of(closure.return_borrow.as_ref()),
+                return_type,
+                effects,
+                body,
+            })
         })
     }
 
@@ -5791,20 +5284,12 @@ enum LookupContainer {
 struct ContainerOutcome {
     accessible: BTreeSet<LookupContainer>,
     inaccessible: BTreeSet<LookupContainer>,
-    escaped_root: bool,
 }
 
 impl ContainerOutcome {
     fn module(module: ModuleRef) -> Self {
         Self {
             accessible: BTreeSet::from([LookupContainer::Module(module)]),
-            ..Self::default()
-        }
-    }
-
-    fn escaped() -> Self {
-        Self {
-            escaped_root: true,
             ..Self::default()
         }
     }
@@ -5994,6 +5479,206 @@ fn declaration_entity(
     ))
 }
 
+/// The identities indexing gives one declaration and its members, which body
+/// resolution looks up rather than builds again.
+struct DeclarationSkeleton {
+    /// The declared entity; an impl declares none.
+    identity: Option<EntityId>,
+    public: bool,
+    /// The owner of the declaration's members and generic parameters.
+    owner: OwnerKey,
+    /// What `Self` names inside the declaration, if anything.
+    self_type: Option<EntityId>,
+    /// The members in source order: fields, variants, trait or impl members,
+    /// or effect operations.
+    members: Vec<EntityId>,
+    /// The fields of each enum variant, in source order.
+    variant_fields: Vec<Vec<EntityId>>,
+}
+
+impl DeclarationSkeleton {
+    fn identity(&self) -> &EntityId {
+        self.identity
+            .as_ref()
+            .expect("every declaration but an impl declares an entity")
+    }
+
+    /// The associated types among the members, by name.
+    fn associated_types(&self) -> BTreeMap<String, EntityId> {
+        self.members
+            .iter()
+            .filter(|member| member.kind == EntityKind::AssociatedType)
+            .map(|member| (member.name.clone(), member.clone()))
+            .collect()
+    }
+}
+
+fn declaration_skeleton(
+    module: &ModuleRef,
+    source: &SourceRef,
+    declaration: &Declaration,
+) -> DeclarationSkeleton {
+    let impl_owner = |kind| OwnerKey {
+        module: module.clone(),
+        source: source.clone(),
+        span: declaration.span,
+        kind,
+        name: "impl".to_owned(),
+    };
+    let (identity, public, owner) = match &declaration.kind {
+        DeclarationKind::InherentImpl(_) => (None, false, impl_owner(EntityKind::InherentImpl)),
+        DeclarationKind::TraitImpl(_) => (None, false, impl_owner(EntityKind::TraitImpl)),
+        DeclarationKind::Function(_)
+        | DeclarationKind::Struct(_)
+        | DeclarationKind::Enum(_)
+        | DeclarationKind::Trait(_)
+        | DeclarationKind::Effect(_)
+        | DeclarationKind::EffectAlias(_)
+        | DeclarationKind::Extern(_)
+        | DeclarationKind::TypeAlias(_)
+        | DeclarationKind::Const(_)
+        | DeclarationKind::Module(_) => {
+            let (identity, public) = declaration_entity(module, source, declaration)
+                .expect("every declaration but an impl declares an entity");
+            let owner = owner_key_from_entity(&identity);
+            (Some(identity), public, owner)
+        }
+    };
+    let id = |span, namespace, kind, name: &str, owner: &OwnerKey| {
+        source_id(
+            module,
+            source,
+            span,
+            namespace,
+            kind,
+            name,
+            Some(owner.clone()),
+        )
+    };
+    let member = |(name, namespace, kind): (&Identifier, Namespace, EntityKind)| {
+        id(name.span, namespace, kind, &name.text, &owner)
+    };
+    let mut variant_fields = Vec::new();
+    let (members, self_span) = match &declaration.kind {
+        DeclarationKind::Struct(declared) => (
+            declared
+                .item
+                .fields
+                .iter()
+                .map(|field| member((&field.name, Namespace::Member, EntityKind::Field)))
+                .collect(),
+            Some(declared.item.name.span),
+        ),
+        DeclarationKind::Enum(declared) => {
+            let mut variants = Vec::new();
+            for variant in &declared.item.variants {
+                let variant_id =
+                    member((&variant.name, Namespace::Value, EntityKind::EnumConstructor));
+                let variant_owner = owner_key_from_entity(&variant_id);
+                let field = |span, name: &str| {
+                    id(
+                        span,
+                        Namespace::Member,
+                        EntityKind::Field,
+                        name,
+                        &variant_owner,
+                    )
+                };
+                variant_fields.push(match &variant.fields {
+                    VariantFields::Unit => Vec::new(),
+                    VariantFields::Positional(fields) => fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, ty)| field(ty.span, &format!("#{index}")))
+                        .collect(),
+                    VariantFields::Named(fields) => fields
+                        .iter()
+                        .map(|named| field(named.name.span, &named.name.text))
+                        .collect(),
+                });
+                variants.push(variant_id);
+            }
+            (variants, Some(declared.item.name.span))
+        }
+        DeclarationKind::Trait(declared) => (
+            declared
+                .item
+                .members
+                .iter()
+                .map(|trait_member| member(trait_member_name(trait_member)))
+                .collect(),
+            Some(declared.item.name.span),
+        ),
+        DeclarationKind::Effect(declared) => (
+            declared
+                .item
+                .operations
+                .iter()
+                .map(|operation| {
+                    member((
+                        &operation.name,
+                        Namespace::Value,
+                        EntityKind::EffectOperation,
+                    ))
+                })
+                .collect(),
+            None,
+        ),
+        DeclarationKind::InherentImpl(InherentImplDeclaration { members, .. })
+        | DeclarationKind::TraitImpl(TraitImplDeclaration { members, .. }) => (
+            members
+                .iter()
+                .map(|impl_member| member(impl_member_name(impl_member)))
+                .collect(),
+            Some(declaration.span),
+        ),
+        DeclarationKind::Function(_)
+        | DeclarationKind::EffectAlias(_)
+        | DeclarationKind::Extern(_)
+        | DeclarationKind::TypeAlias(_)
+        | DeclarationKind::Const(_)
+        | DeclarationKind::Module(_) => (Vec::new(), None),
+    };
+    let self_type =
+        self_span.map(|span| id(span, Namespace::Type, EntityKind::SelfType, "Self", &owner));
+    DeclarationSkeleton {
+        identity,
+        public,
+        owner,
+        self_type,
+        members,
+        variant_fields,
+    }
+}
+
+/// The name, namespace and kind of a trait member.
+fn trait_member_name(member: &TraitMember) -> (&Identifier, Namespace, EntityKind) {
+    match &member.kind {
+        TraitMemberKind::Method(method) => (&method.name, Namespace::Value, EntityKind::Method),
+        TraitMemberKind::AssociatedType(associated) => (
+            &associated.name,
+            Namespace::Type,
+            EntityKind::AssociatedType,
+        ),
+    }
+}
+
+/// The name, namespace and kind of an impl member.
+fn impl_member_name(member: &ImplMember) -> (&Identifier, Namespace, EntityKind) {
+    match &member.kind {
+        ImplMemberKind::Function(function) => (
+            &function.signature.name,
+            Namespace::Value,
+            EntityKind::Method,
+        ),
+        ImplMemberKind::AssociatedType(associated) => (
+            &associated.name,
+            Namespace::Type,
+            EntityKind::AssociatedType,
+        ),
+    }
+}
+
 fn add_delivery(table: &mut BindingTable, delivery: Delivery, namespace: Namespace, name: String) {
     table
         .entry((namespace, name))
@@ -6079,13 +5764,6 @@ pub(crate) fn owner_key_from_entity(entity: &EntityId) -> OwnerKey {
     }
 }
 
-fn owner_site_span(entity: &EntityId) -> Span {
-    match &entity.site {
-        EntitySite::Source(origin) => origin.span,
-        EntitySite::Language | EntitySite::Module(_) => Span::new(0, 0),
-    }
-}
-
 fn owner_public(state: &ResolverState, owner: &EntityId) -> bool {
     state
         .entities
@@ -6093,30 +5771,57 @@ fn owner_public(state: &ResolverState, owner: &EntityId) -> bool {
         .is_some_and(|entity| entity.public)
 }
 
-fn core_role_bindings(roles: &CoreRoles) -> BTreeMap<String, EntityId> {
-    [
-        ("Option", &roles.option.declaration),
-        ("Ordering", &roles.ordering.declaration),
-        ("PartialEq", &roles.partial_eq.declaration),
-        ("Eq", &roles.eq),
-        ("PartialOrd", &roles.partial_ord.declaration),
-        ("Ord", &roles.ord.declaration),
-        ("Drop", &roles.drop.declaration),
-        ("Clone", &roles.clone.declaration),
-        ("Copy", &roles.copy),
-        ("Display", &roles.display.declaration),
-        ("Debug", &roles.debug.declaration),
-        ("Hash", &roles.hash.declaration),
-        ("Iterator", &roles.iterator.declaration),
-        ("Iterable", &roles.iterable.declaration),
-    ]
-    .into_iter()
-    .map(|(name, identity)| (name.to_owned(), identity.clone()))
-    .collect()
+/// The roles the checker and later stages use, taken from the core entities
+/// indexing found.
+fn core_roles(roles: &CoreEntities) -> CoreRoles {
+    let declaration = |role: &str| roles[role].declaration.clone();
+    let member = |role: &str, name: &str| roles[role].members[name].clone();
+    let method = |role: &str, name: &str| CoreMethodRole {
+        declaration: declaration(role),
+        method: member(role, name),
+    };
+    CoreRoles {
+        option: CoreOptionRole {
+            declaration: declaration("Option"),
+            some: member("Option", "Some"),
+            none: member("Option", "None"),
+        },
+        ordering: CoreOrderingRole {
+            declaration: declaration("Ordering"),
+            less: member("Ordering", "Less"),
+            equal: member("Ordering", "Equal"),
+            greater: member("Ordering", "Greater"),
+        },
+        partial_eq: method("PartialEq", "eq"),
+        eq: declaration("Eq"),
+        partial_ord: method("PartialOrd", "partial_cmp"),
+        ord: method("Ord", "cmp"),
+        drop: method("Drop", "drop"),
+        clone: method("Clone", "clone"),
+        copy: declaration("Copy"),
+        display: method("Display", "to_str"),
+        debug: method("Debug", "debug"),
+        hash: method("Hash", "hash"),
+        iterator: CoreIteratorRole {
+            declaration: declaration("Iterator"),
+            item: member("Iterator", "Item"),
+            next: member("Iterator", "next"),
+        },
+        iterable: CoreIterableRole {
+            declaration: declaration("Iterable"),
+            item: member("Iterable", "Item"),
+            iter_type: member("Iterable", "Iter"),
+            iter: member("Iterable", "iter"),
+        },
+    }
+}
+
+fn is_core_role_name(name: &str) -> bool {
+    CORE_PROFILE.iter().any(|role| role.name == name)
 }
 
 fn is_exact_core_binding(core: LibraryId, name: &str, target: &EntityId) -> bool {
-    (CORE_ENUMS.contains(&name) || CORE_TRAITS.contains(&name))
+    is_core_role_name(name)
         && target.name == name
         && target.namespace == Namespace::Type
         && target.owner.is_none()
@@ -6133,11 +5838,7 @@ fn is_exact_core_binding(core: LibraryId, name: &str, target: &EntityId) -> bool
 
 fn is_protected_name(namespace: Namespace, name: &str) -> bool {
     match namespace {
-        Namespace::Type => {
-            LANGUAGE_TYPES.contains(&name)
-                || CORE_ENUMS.contains(&name)
-                || CORE_TRAITS.contains(&name)
-        }
+        Namespace::Type => LANGUAGE_TYPES.contains(&name) || is_core_role_name(name),
         Namespace::Effect => LANGUAGE_EFFECTS.contains(&name),
         Namespace::Value | Namespace::Member => false,
     }
@@ -6274,7 +5975,9 @@ fn first_binding_diagnostic(
         .map(|(_, diagnostic)| diagnostic)
 }
 
-fn first_stage_diagnostic(
+/// The diagnostic a stage reports among all it found: the first by module,
+/// then by primary position, then by kind.
+pub(crate) fn first_stage_diagnostic(
     diagnostics: Vec<(ModuleRef, ProjectDiagnostic)>,
 ) -> Option<ProjectDiagnostic> {
     diagnostics
@@ -6592,7 +6295,7 @@ mod tests {
             &roles.iterator.declaration,
             &roles.iterable.declaration,
         ];
-        assert_eq!(CORE_ENUMS.len() + CORE_TRAITS.len(), declarations.len());
+        assert_eq!(CORE_PROFILE.len(), declarations.len());
         assert!(declarations.iter().all(|identity| {
             identity.module == ModuleRef::root(TEST_CORE)
                 && matches!(
@@ -6654,9 +6357,7 @@ mod tests {
                 .entities
                 .keys()
                 .filter(|identity| {
-                    identity.module.is_language()
-                        && (CORE_ENUMS.contains(&identity.name.as_str())
-                            || CORE_TRAITS.contains(&identity.name.as_str()))
+                    identity.module.is_language() && is_core_role_name(&identity.name)
                 })
                 .count(),
             0,
