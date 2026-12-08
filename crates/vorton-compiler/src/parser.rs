@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::diagnostic::{ExpectedToken, FrontendDiagnostic, LayoutDiagnosticKind};
-use crate::lexer::{Tag, Token, TokenKind};
+use crate::lexer::{Tag, Token};
 
 pub(crate) fn parse(
     tokens: Vec<Token>,
@@ -43,6 +43,14 @@ struct Parser {
     depth: usize,
 }
 
+/// The optional `-> Type`, `-> &Type` or `-> &mut Type` and the optional
+/// `with {…}` after the parameters of a function, function type or closure.
+struct ReturnClause {
+    borrow: Option<Spanned<BorrowKind>>,
+    ty: Option<TypeExpr>,
+    effects: Option<EffectSet>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParameterContext {
     /// Named functions, methods and trait methods: types required, receiver allowed.
@@ -81,15 +89,9 @@ impl Parser {
             None
         };
         let uses = self.parse_use_declarations(Tag::Eof)?;
-        let mut items = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::Eof) {
-                break;
-            }
-            items.push(self.parse_declaration(Tag::Eof)?);
-            self.end_item(Tag::Eof, Tag::Semicolon)?;
-        }
+        let items = self.sequence(Tag::Eof, Tag::Semicolon, |parser| {
+            parser.parse_declaration(Tag::Eof)
+        })?;
         self.expect(Tag::Eof)?;
         Ok(Program {
             span: Span::new(0, source_length),
@@ -158,33 +160,9 @@ impl Parser {
             Some(UseSuffix::Alias(self.expect_identifier()?))
         } else if self.at(Tag::ColonColon) && self.nth_tag(1) == Tag::LBrace {
             let suffix_start = self.bump().span.start;
-            self.expect(Tag::LBrace)?;
-            let saved = self.enter(false);
-            let mut items = Vec::new();
-            if !self.at(Tag::RBrace) {
-                loop {
-                    let item_start = self.current().span.start;
-                    let name = self.expect_identifier()?;
-                    let alias = if self.eat(Tag::As).is_some() {
-                        Some(self.expect_identifier()?)
-                    } else {
-                        None
-                    };
-                    let item_end = alias.as_ref().map_or(name.span.end, |alias| alias.span.end);
-                    items.push(UseItem {
-                        span: Span::new(item_start, item_end),
-                        name,
-                        alias,
-                    });
-                    if self.eat(Tag::Comma).is_none() || self.at(Tag::RBrace) {
-                        break;
-                    }
-                }
-            }
-            let end = self.expect(Tag::RBrace)?.span.end;
-            self.newlines = saved;
+            let (items, braces) = self.delimited(Tag::LBrace, Tag::RBrace, Self::parse_use_item)?;
             Some(UseSuffix::Items {
-                span: Span::new(suffix_start, end),
+                span: Span::new(suffix_start, braces.end),
                 items,
             })
         } else {
@@ -195,6 +173,22 @@ impl Parser {
             visibility,
             path,
             suffix,
+        })
+    }
+
+    fn parse_use_item(&mut self) -> Result<UseItem, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let name = self.expect_identifier()?;
+        let alias = if self.eat(Tag::As).is_some() {
+            Some(self.expect_identifier()?)
+        } else {
+            None
+        };
+        let end = alias.as_ref().map_or(name.span.end, |alias| alias.span.end);
+        Ok(UseItem {
+            span: Span::new(start, end),
+            name,
+            alias,
         })
     }
 
@@ -307,16 +301,11 @@ impl Parser {
         let name = self.expect_identifier()?;
         let (type_parameters, effect_parameters) = self.parse_callable_parameters()?;
         let parameters = self.parse_parameters(context)?;
-        let (return_borrow, return_type) = if self.eat(Tag::Arrow).is_some() {
-            (self.parse_borrow(), Some(self.parse_type_expr()?))
-        } else {
-            (None, None)
-        };
-        let effects = if self.eat(Tag::With).is_some() {
-            Some(self.parse_effect_set()?)
-        } else {
-            None
-        };
+        let ReturnClause {
+            borrow: return_borrow,
+            ty: return_type,
+            effects,
+        } = self.parse_return_clause()?;
         Ok(FunctionSignature {
             name,
             type_parameters,
@@ -328,24 +317,34 @@ impl Parser {
         })
     }
 
+    fn parse_return_clause(&mut self) -> Result<ReturnClause, FrontendDiagnostic> {
+        let (borrow, ty) = if self.eat(Tag::Arrow).is_some() {
+            (self.parse_borrow(), Some(self.parse_type_expr()?))
+        } else {
+            (None, None)
+        };
+        let effects = if self.eat(Tag::With).is_some() {
+            Some(self.parse_effect_set()?)
+        } else {
+            None
+        };
+        Ok(ReturnClause {
+            borrow,
+            ty,
+            effects,
+        })
+    }
+
     fn parse_parameters(
         &mut self,
         context: ParameterContext,
     ) -> Result<Vec<Parameter>, FrontendDiagnostic> {
-        self.expect(Tag::LParen)?;
-        let saved = self.enter(false);
-        let mut parameters = Vec::new();
-        if !self.at(Tag::RParen) {
-            loop {
-                let receiver = parameters.is_empty() && context == ParameterContext::Function;
-                parameters.push(self.parse_parameter(context, receiver)?);
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RParen) {
-                    break;
-                }
-            }
-        }
-        self.expect(Tag::RParen)?;
-        self.newlines = saved;
+        let mut first = true;
+        let (parameters, _) = self.delimited(Tag::LParen, Tag::RParen, |parser| {
+            let receiver = first && context == ParameterContext::Function;
+            first = false;
+            parser.parse_parameter(context, receiver)
+        })?;
         Ok(parameters)
     }
 
@@ -432,29 +431,7 @@ impl Parser {
     fn parse_struct_declaration(&mut self) -> Result<StructDeclaration, FrontendDiagnostic> {
         let name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(false);
-        let mut fields = Vec::new();
-        if !self.at(Tag::RBrace) {
-            loop {
-                let start = self.current().span.start;
-                let visibility = self.parse_visibility();
-                let field_name = self.expect_identifier()?;
-                self.expect(Tag::Colon)?;
-                let ty = self.parse_type_expr()?;
-                fields.push(StructField {
-                    span: Span::new(start, ty.span.end),
-                    visibility,
-                    name: field_name,
-                    ty,
-                });
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RBrace) {
-                    break;
-                }
-            }
-        }
-        self.expect(Tag::RBrace)?;
-        self.newlines = saved;
+        let (fields, _) = self.delimited(Tag::LBrace, Tag::RBrace, Self::parse_struct_field)?;
         Ok(StructDeclaration {
             name,
             type_parameters,
@@ -462,54 +439,47 @@ impl Parser {
         })
     }
 
+    fn parse_struct_field(&mut self) -> Result<StructField, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let visibility = self.parse_visibility();
+        let name = self.expect_identifier()?;
+        self.expect(Tag::Colon)?;
+        let ty = self.parse_type_expr()?;
+        Ok(StructField {
+            span: Span::new(start, ty.span.end),
+            visibility,
+            name,
+            ty,
+        })
+    }
+
     fn parse_enum_declaration(&mut self) -> Result<EnumDeclaration, FrontendDiagnostic> {
         let name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(false);
-        let mut variants = Vec::new();
-        if !self.at(Tag::RBrace) {
-            loop {
-                let start = self.current().span.start;
-                let variant_name = self.expect_identifier()?;
-                let fields = if self.eat(Tag::LParen).is_some() {
-                    let mut values = vec![self.parse_type_expr()?];
-                    while self.eat(Tag::Comma).is_some() && !self.at(Tag::RParen) {
-                        values.push(self.parse_type_expr()?);
-                    }
-                    self.expect(Tag::RParen)?;
-                    VariantFields::Positional(values)
-                } else if self.eat(Tag::LBrace).is_some() {
-                    let mut values = Vec::new();
-                    if !self.at(Tag::RBrace) {
-                        loop {
-                            values.push(self.parse_named_field()?);
-                            if self.eat(Tag::Comma).is_none() || self.at(Tag::RBrace) {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(Tag::RBrace)?;
-                    VariantFields::Named(values)
-                } else {
-                    VariantFields::Unit
-                };
-                variants.push(EnumVariant {
-                    span: Span::new(start, self.previous_end()),
-                    name: variant_name,
-                    fields,
-                });
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RBrace) {
-                    break;
-                }
-            }
-        }
-        self.expect(Tag::RBrace)?;
-        self.newlines = saved;
+        let (variants, _) = self.delimited(Tag::LBrace, Tag::RBrace, Self::parse_enum_variant)?;
         Ok(EnumDeclaration {
             name,
             type_parameters,
             variants,
+        })
+    }
+
+    fn parse_enum_variant(&mut self) -> Result<EnumVariant, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let name = self.expect_identifier()?;
+        let fields = if self.at(Tag::LParen) {
+            let (types, _) = self.delimited1(Tag::LParen, Tag::RParen, Self::parse_type_expr)?;
+            VariantFields::Positional(types)
+        } else if self.at(Tag::LBrace) {
+            let (fields, _) = self.delimited(Tag::LBrace, Tag::RBrace, Self::parse_named_field)?;
+            VariantFields::Named(fields)
+        } else {
+            VariantFields::Unit
+        };
+        Ok(EnumVariant {
+            span: Span::new(start, self.previous_end()),
+            name,
+            fields,
         })
     }
 
@@ -557,44 +527,31 @@ impl Parser {
         &mut self,
         inherent: bool,
     ) -> Result<Vec<ImplMember>, FrontendDiagnostic> {
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(true);
-        let mut members = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::RBrace) {
-                break;
-            }
-            members.push(self.parse_impl_member(inherent)?);
-            self.end_item(Tag::RBrace, Tag::Semicolon)?;
-        }
-        self.expect(Tag::RBrace)?;
-        self.newlines = saved;
+        let (members, _) =
+            self.braced_sequence(Tag::Semicolon, |parser| parser.parse_impl_member(inherent))?;
         Ok(members)
     }
 
     fn parse_where_clause(&mut self) -> Result<WhereClause, FrontendDiagnostic> {
         let keyword = self.expect(Tag::Where)?;
-        let mut predicates = Vec::new();
-        loop {
-            let start = self.current().span.start;
-            let subject = self.parse_type_expr()?;
-            self.expect(Tag::Colon)?;
-            let bounds = self.parse_bounds()?;
-            let end = bounds.last().expect("where predicate has a bound").span.end;
-            predicates.push(WherePredicate {
-                span: Span::new(start, end),
-                subject,
-                bounds,
-            });
-            if self.eat(Tag::Comma).is_none() || self.at(Tag::LBrace) {
-                break;
-            }
-        }
+        let predicates = self.comma_separated1(Tag::LBrace, Self::parse_where_predicate)?;
         Ok(WhereClause {
             span: Span::new(keyword.span.start, self.previous_end()),
             keyword_span: keyword.span,
             predicates,
+        })
+    }
+
+    fn parse_where_predicate(&mut self) -> Result<WherePredicate, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let subject = self.parse_type_expr()?;
+        self.expect(Tag::Colon)?;
+        let bounds = self.parse_bounds()?;
+        let end = bounds.last().expect("where predicate has a bound").span.end;
+        Ok(WherePredicate {
+            span: Span::new(start, end),
+            subject,
+            bounds,
         })
     }
 
@@ -642,47 +599,7 @@ impl Parser {
         } else {
             Vec::new()
         };
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(true);
-        let mut members = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::RBrace) {
-                break;
-            }
-            let start = self.current().span.start;
-            let kind = if self.eat(Tag::Fn).is_some() {
-                TraitMemberKind::Method(self.parse_function_signature(ParameterContext::Function)?)
-            } else if self.at_contextual("type") {
-                self.bump();
-                let name = self.expect_identifier()?;
-                let bounds = if self.eat(Tag::Colon).is_some() {
-                    self.parse_bounds()?
-                } else {
-                    Vec::new()
-                };
-                let default = if self.eat(Tag::Equal).is_some() {
-                    Some(self.parse_type_expr()?)
-                } else {
-                    None
-                };
-                TraitMemberKind::AssociatedType(TraitAssociatedType {
-                    name,
-                    bounds,
-                    default,
-                })
-            } else {
-                return Err(self.unexpected(vec![
-                    Tag::Fn.expected(),
-                    ExpectedToken::Fixed("type".to_owned()),
-                    Tag::RBrace.expected(),
-                ]));
-            };
-            members.push(Spanned::new(kind, Span::new(start, self.previous_end())));
-            self.end_item(Tag::RBrace, Tag::Semicolon)?;
-        }
-        self.expect(Tag::RBrace)?;
-        self.newlines = saved;
+        let (members, _) = self.braced_sequence(Tag::Semicolon, Self::parse_trait_member)?;
         Ok(TraitDeclaration {
             name,
             type_parameters,
@@ -691,36 +608,60 @@ impl Parser {
         })
     }
 
+    fn parse_trait_member(&mut self) -> Result<TraitMember, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let kind = if self.eat(Tag::Fn).is_some() {
+            TraitMemberKind::Method(self.parse_function_signature(ParameterContext::Function)?)
+        } else if self.at_contextual("type") {
+            self.bump();
+            let name = self.expect_identifier()?;
+            let bounds = if self.eat(Tag::Colon).is_some() {
+                self.parse_bounds()?
+            } else {
+                Vec::new()
+            };
+            let default = if self.eat(Tag::Equal).is_some() {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+            TraitMemberKind::AssociatedType(TraitAssociatedType {
+                name,
+                bounds,
+                default,
+            })
+        } else {
+            return Err(self.unexpected(vec![
+                Tag::Fn.expected(),
+                ExpectedToken::Fixed("type".to_owned()),
+                Tag::RBrace.expected(),
+            ]));
+        };
+        Ok(Spanned::new(kind, Span::new(start, self.previous_end())))
+    }
+
     fn parse_effect_declaration(&mut self) -> Result<EffectDeclaration, FrontendDiagnostic> {
         let name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(true);
-        let mut operations = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::RBrace) {
-                break;
-            }
-            let start = self.expect(Tag::Fn)?.span.start;
-            let operation_name = self.expect_identifier()?;
-            let parameters = self.parse_parameters(ParameterContext::Fixed)?;
-            self.expect(Tag::Arrow)?;
-            let return_type = self.parse_type_expr()?;
-            operations.push(EffectOperation {
-                span: Span::new(start, return_type.span.end),
-                name: operation_name,
-                parameters,
-                return_type,
-            });
-            self.end_item(Tag::RBrace, Tag::Semicolon)?;
-        }
-        self.expect(Tag::RBrace)?;
-        self.newlines = saved;
+        let (operations, _) = self.braced_sequence(Tag::Semicolon, Self::parse_effect_operation)?;
         Ok(EffectDeclaration {
             name,
             type_parameters,
             operations,
+        })
+    }
+
+    fn parse_effect_operation(&mut self) -> Result<EffectOperation, FrontendDiagnostic> {
+        let start = self.expect(Tag::Fn)?.span.start;
+        let name = self.expect_identifier()?;
+        let parameters = self.parse_parameters(ParameterContext::Fixed)?;
+        self.expect(Tag::Arrow)?;
+        let return_type = self.parse_type_expr()?;
+        Ok(EffectOperation {
+            span: Span::new(start, return_type.span.end),
+            name,
+            parameters,
+            return_type,
         })
     }
 
@@ -796,20 +737,13 @@ impl Parser {
         } else {
             None
         };
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(true);
-        let uses = self.parse_use_declarations(Tag::RBrace)?;
-        let mut items = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::RBrace) {
-                break;
-            }
-            items.push(self.parse_declaration(Tag::RBrace)?);
-            self.end_item(Tag::RBrace, Tag::Semicolon)?;
-        }
-        self.expect(Tag::RBrace)?;
-        self.newlines = saved;
+        let ((uses, items), _) = self.enclosed(Tag::LBrace, Tag::RBrace, true, |parser| {
+            let uses = parser.parse_use_declarations(Tag::RBrace)?;
+            let items = parser.sequence(Tag::RBrace, Tag::Semicolon, |parser| {
+                parser.parse_declaration(Tag::RBrace)
+            })?;
+            Ok((uses, items))
+        })?;
         Ok(ModuleDeclaration {
             name,
             requires,
@@ -819,52 +753,36 @@ impl Parser {
     }
 
     fn parse_type_parameters(&mut self) -> Result<Vec<TypeParameter>, FrontendDiagnostic> {
-        if self.eat(Tag::Less).is_none() {
+        if !self.at(Tag::Less) {
             return Ok(Vec::new());
         }
-        let saved = self.enter(false);
-        let mut parameters = Vec::new();
-        loop {
-            parameters.push(self.parse_type_parameter()?);
-            if self.eat(Tag::Comma).is_none() || self.at(Tag::Greater) {
-                break;
-            }
-        }
-        self.expect(Tag::Greater)?;
-        self.newlines = saved;
+        let (parameters, _) =
+            self.delimited1(Tag::Less, Tag::Greater, Self::parse_type_parameter)?;
         Ok(parameters)
     }
 
     fn parse_callable_parameters(
         &mut self,
     ) -> Result<(Vec<TypeParameter>, Vec<EffectParameter>), FrontendDiagnostic> {
-        if self.eat(Tag::Less).is_none() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let saved = self.enter(false);
         let mut type_parameters = Vec::new();
         let mut effect_parameters = Vec::new();
-        let mut saw_effect = false;
-        loop {
-            if self.at(Tag::Effect) {
-                saw_effect = true;
-                let start = self.bump().span.start;
-                let name = self.expect_identifier()?;
-                effect_parameters.push(EffectParameter {
-                    span: Span::new(start, name.span.end),
-                    name,
-                });
-            } else if saw_effect {
-                return Err(self.unexpected(vec![Tag::Effect.expected()]));
-            } else {
-                type_parameters.push(self.parse_type_parameter()?);
-            }
-            if self.eat(Tag::Comma).is_none() || self.at(Tag::Greater) {
-                break;
-            }
+        if self.at(Tag::Less) {
+            self.delimited1(Tag::Less, Tag::Greater, |parser| {
+                if parser.at(Tag::Effect) {
+                    let start = parser.bump().span.start;
+                    let name = parser.expect_identifier()?;
+                    effect_parameters.push(EffectParameter {
+                        span: Span::new(start, name.span.end),
+                        name,
+                    });
+                } else if !effect_parameters.is_empty() {
+                    return Err(parser.unexpected(vec![Tag::Effect.expected()]));
+                } else {
+                    type_parameters.push(parser.parse_type_parameter()?);
+                }
+                Ok(())
+            })?;
         }
-        self.expect(Tag::Greater)?;
-        self.newlines = saved;
         Ok((type_parameters, effect_parameters))
     }
 
@@ -902,45 +820,38 @@ impl Parser {
 
     fn parse_function_type(&mut self) -> Result<TypeExpr, FrontendDiagnostic> {
         let start = self.expect(Tag::Fn)?.span.start;
-        self.expect(Tag::LParen)?;
-        let saved = self.enter(false);
-        let mut parameters = Vec::new();
-        if !self.at(Tag::RParen) {
-            loop {
-                let parameter_start = self.current().span.start;
-                let borrow = self.parse_borrow();
-                let ty = self.parse_type_expr()?;
-                parameters.push(FunctionTypeParameter {
-                    span: Span::new(parameter_start, ty.span.end),
-                    borrow,
-                    ty,
-                });
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RParen) {
-                    break;
-                }
-            }
-        }
-        self.expect(Tag::RParen)?;
-        self.newlines = saved;
-        let (return_borrow, return_type) = if self.eat(Tag::Arrow).is_some() {
-            (self.parse_borrow(), Some(Box::new(self.parse_type_expr()?)))
-        } else {
-            (None, None)
-        };
-        let effects = if self.eat(Tag::With).is_some() {
-            Some(self.parse_effect_set()?)
-        } else {
-            None
-        };
+        let (parameters, _) = self.delimited(
+            Tag::LParen,
+            Tag::RParen,
+            Self::parse_function_type_parameter,
+        )?;
+        let ReturnClause {
+            borrow: return_borrow,
+            ty: return_type,
+            effects,
+        } = self.parse_return_clause()?;
         Ok(Spanned::new(
             TypeKind::Function(FunctionType {
                 parameters,
                 return_borrow,
-                return_type,
+                return_type: return_type.map(Box::new),
                 effects,
             }),
             Span::new(start, self.previous_end()),
         ))
+    }
+
+    fn parse_function_type_parameter(
+        &mut self,
+    ) -> Result<FunctionTypeParameter, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let borrow = self.parse_borrow();
+        let ty = self.parse_type_expr()?;
+        Ok(FunctionTypeParameter {
+            span: Span::new(start, ty.span.end),
+            borrow,
+            ty,
+        })
     }
 
     fn parse_named_type(&mut self) -> Result<NamedType, FrontendDiagnostic> {
@@ -960,77 +871,46 @@ impl Parser {
     }
 
     fn parse_type_arguments(&mut self) -> Result<Vec<TypeArgument>, FrontendDiagnostic> {
-        if self.eat(Tag::Less).is_none() {
+        if !self.at(Tag::Less) {
             return Ok(Vec::new());
         }
-        let saved = self.enter(false);
-        let mut arguments = Vec::new();
-        loop {
-            if self.at(Tag::Ident) && self.nth_tag(1) == Tag::Equal {
-                let start = self.current().span.start;
-                let name = self.expect_identifier()?;
-                self.expect(Tag::Equal)?;
-                let value = self.parse_type_expr()?;
-                arguments.push(TypeArgument::AssociatedType {
-                    span: Span::new(start, value.span.end),
-                    name,
-                    value,
-                });
-            } else {
-                arguments.push(TypeArgument::Type(self.parse_type_expr()?));
-            }
-            if self.eat(Tag::Comma).is_none() || self.at(Tag::Greater) {
-                break;
-            }
-        }
-        self.expect(Tag::Greater)?;
-        self.newlines = saved;
+        let (arguments, _) = self.delimited1(Tag::Less, Tag::Greater, Self::parse_type_argument)?;
         Ok(arguments)
     }
 
+    fn parse_type_argument(&mut self) -> Result<TypeArgument, FrontendDiagnostic> {
+        if self.at(Tag::Ident) && self.nth_tag(1) == Tag::Equal {
+            let start = self.current().span.start;
+            let name = self.expect_identifier()?;
+            self.expect(Tag::Equal)?;
+            let value = self.parse_type_expr()?;
+            Ok(TypeArgument::AssociatedType {
+                span: Span::new(start, value.span.end),
+                name,
+                value,
+            })
+        } else {
+            Ok(TypeArgument::Type(self.parse_type_expr()?))
+        }
+    }
+
     fn parse_parenthesized_type(&mut self) -> Result<TypeExpr, FrontendDiagnostic> {
-        let start = self.expect(Tag::LParen)?.span.start;
-        let saved = self.enter(false);
-        let first = self.parse_type_expr()?;
-        if self.eat(Tag::Comma).is_none() {
-            let end = self.expect(Tag::RParen)?.span.end;
-            self.newlines = saved;
-            return Ok(Spanned::new(
-                TypeKind::Grouped(Box::new(first)),
-                Span::new(start, end),
-            ));
-        }
-        let second = self.parse_type_expr()?;
-        let mut elements = vec![first, second];
-        while self.eat(Tag::Comma).is_some() && !self.at(Tag::RParen) {
-            elements.push(self.parse_type_expr()?);
-        }
-        let end = self.expect(Tag::RParen)?.span.end;
-        self.newlines = saved;
-        Ok(Spanned::new(
-            TypeKind::Tuple(elements),
-            Span::new(start, end),
-        ))
+        let (kind, span) = self.enclosed(Tag::LParen, Tag::RParen, false, |parser| {
+            let first = parser.parse_type_expr()?;
+            if parser.eat(Tag::Comma).is_none() {
+                return Ok(TypeKind::Grouped(Box::new(first)));
+            }
+            let rest = parser.comma_separated1(Tag::RParen, Self::parse_type_expr)?;
+            Ok(TypeKind::Tuple(
+                std::iter::once(first).chain(rest).collect(),
+            ))
+        })?;
+        Ok(Spanned::new(kind, span))
     }
 
     fn parse_effect_set(&mut self) -> Result<EffectSet, FrontendDiagnostic> {
-        let start = self.expect(Tag::LBrace)?.span.start;
-        let saved = self.enter(false);
-        let mut effects = Vec::new();
-        if !self.at(Tag::RBrace) {
-            loop {
-                effects.push(self.parse_effect_expr()?);
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RBrace) {
-                    break;
-                }
-            }
-        }
-        let end = self.expect(Tag::RBrace)?.span.end;
-        self.newlines = saved;
-        Ok(EffectSet {
-            span: Span::new(start, end),
-            effects,
-        })
+        let (effects, span) = self.delimited(Tag::LBrace, Tag::RBrace, Self::parse_effect_expr)?;
+        Ok(EffectSet { span, effects })
     }
 
     fn parse_effect_expr(&mut self) -> Result<EffectExpr, FrontendDiagnostic> {
@@ -1058,29 +938,29 @@ impl Parser {
     fn parse_effect_application_arguments(
         &mut self,
     ) -> Result<(Vec<TypeExpr>, Vec<EffectRowArgument>), FrontendDiagnostic> {
-        if self.eat(Tag::Less).is_none() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let saved = self.enter(false);
-        let mut arguments = vec![self.parse_type_expr()?];
+        let mut arguments = Vec::new();
         let mut effect_arguments = Vec::new();
-        let mut saw_effect = false;
-        while self.eat(Tag::Comma).is_some() && !self.at(Tag::Greater) {
-            if let Some(effect) = self.eat(Tag::Effect) {
-                saw_effect = true;
-                let effects = self.parse_effect_set()?;
-                effect_arguments.push(EffectRowArgument {
-                    span: Span::new(effect.span.start, effects.span.end),
-                    effects,
-                });
-            } else if saw_effect {
-                return Err(self.unexpected(vec![Tag::Effect.expected(), Tag::Greater.expected()]));
-            } else {
-                arguments.push(self.parse_type_expr()?);
-            }
+        if self.at(Tag::Less) {
+            self.delimited1(Tag::Less, Tag::Greater, |parser| {
+                // The first argument is always a type.
+                if arguments.is_empty() {
+                    arguments.push(parser.parse_type_expr()?);
+                } else if let Some(effect) = parser.eat(Tag::Effect) {
+                    let effects = parser.parse_effect_set()?;
+                    effect_arguments.push(EffectRowArgument {
+                        span: Span::new(effect.span.start, effects.span.end),
+                        effects,
+                    });
+                } else if !effect_arguments.is_empty() {
+                    return Err(
+                        parser.unexpected(vec![Tag::Effect.expected(), Tag::Greater.expected()])
+                    );
+                } else {
+                    arguments.push(parser.parse_type_expr()?);
+                }
+                Ok(())
+            })?;
         }
-        self.expect(Tag::Greater)?;
-        self.newlines = saved;
         Ok((arguments, effect_arguments))
     }
 
@@ -1196,13 +1076,10 @@ impl Parser {
                 span,
             ));
         }
-        let (operator, kind) = if let Some(operator) = self.eat(Tag::Minus) {
-            (operator, UnaryOperator::Negate)
-        } else if let Some(operator) = self.eat(Tag::Bang) {
-            (operator, UnaryOperator::Not)
-        } else {
+        let Some(kind) = unary_operator(self.current_tag()) else {
             return self.parse_postfix(allow_named);
         };
+        let operator = self.bump();
         let operand = self.parse_unary(allow_named)?;
         let span = Span::new(operator.span.start, operand.span.end);
         Ok(Spanned::new(
@@ -1288,166 +1165,98 @@ impl Parser {
     }
 
     fn parse_index(&mut self) -> Result<(Expr, usize), FrontendDiagnostic> {
-        self.expect(Tag::LBracket)?;
-        let saved = self.enter(false);
-        let index = self.parse_expr()?;
-        let end = self.expect(Tag::RBracket)?.span.end;
-        self.newlines = saved;
-        Ok((index, end))
+        let (index, span) = self.enclosed(Tag::LBracket, Tag::RBracket, false, Self::parse_expr)?;
+        Ok((index, span.end))
     }
 
     fn parse_call_arguments(&mut self) -> Result<(Vec<Expr>, usize), FrontendDiagnostic> {
-        self.expect(Tag::LParen)?;
-        let saved = self.enter(false);
-        let mut arguments = Vec::new();
-        if !self.at(Tag::RParen) {
-            loop {
-                arguments.push(self.parse_expr()?);
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RParen) {
-                    break;
-                }
-            }
-        }
-        let end = self.expect(Tag::RParen)?.span.end;
-        self.newlines = saved;
-        Ok((arguments, end))
+        let (arguments, span) = self.delimited(Tag::LParen, Tag::RParen, Self::parse_expr)?;
+        Ok((arguments, span.end))
     }
 
     fn parse_primary(&mut self, allow_named: bool) -> Result<Expr, FrontendDiagnostic> {
-        let token = self.current().clone();
-        match token.kind {
-            TokenKind::Integer(value) => {
-                self.bump();
-                Ok(Spanned::new(ExprKind::Integer(value), token.span))
-            }
-            TokenKind::Float(value) => {
-                self.bump();
-                Ok(Spanned::new(ExprKind::Float(value), token.span))
-            }
-            TokenKind::String(value) => {
-                self.bump();
-                Ok(Spanned::new(ExprKind::String(value), token.span))
-            }
-            TokenKind::RawString(value, delimiter) => {
-                self.bump();
-                Ok(Spanned::new(
-                    ExprKind::RawString { value, delimiter },
-                    token.span,
-                ))
-            }
-            TokenKind::InterpolationStart(_) => self.parse_interpolated_string(),
-            TokenKind::True | TokenKind::False => {
-                self.bump();
-                Ok(Spanned::new(
-                    ExprKind::Boolean(token.kind.tag() == Tag::True),
-                    token.span,
-                ))
-            }
-            TokenKind::Ident(_) | TokenKind::Super => {
-                let path = self.parse_path(false)?;
-                if allow_named && self.at(Tag::LBrace) && !self.line_break_here() {
-                    self.parse_named_construct(path)
-                } else {
-                    let span = path.span;
-                    Ok(Spanned::new(ExprKind::Path(path), span))
-                }
-            }
-            TokenKind::LBracket => self.parse_list_literal(),
-            TokenKind::LParen => self.parse_parenthesized_or_tuple(),
-            TokenKind::LBrace => {
-                let block = self.parse_block()?;
-                let span = block.span;
-                Ok(Spanned::new(ExprKind::Block(block), span))
-            }
-            TokenKind::If => self.parse_if_expression(),
-            TokenKind::Match => self.parse_match_expression(),
-            TokenKind::Handle => self.parse_handle_expression(),
-            TokenKind::Fn => self.parse_closure_expression(),
-            TokenKind::Unsafe => self.parse_unsafe_expression(),
-            _ => Err(self.unexpected(expression_expectations())),
+        match primary_parser(self.current_tag()) {
+            Some(parse) => parse(self, allow_named),
+            None => Err(self.unexpected(expression_expectations())),
         }
     }
 
+    /// Consumes the current token and makes a node of its text with `kind`.
+    fn literal<K>(&mut self, kind: impl FnOnce(String) -> K) -> Spanned<K> {
+        let token = self.bump();
+        Spanned::new(kind(token.text), token.span)
+    }
+
+    fn parse_path_expression(&mut self, allow_named: bool) -> Result<Expr, FrontendDiagnostic> {
+        let path = self.parse_path(false)?;
+        if allow_named && self.at(Tag::LBrace) && !self.line_break_here() {
+            self.parse_named_construct(path)
+        } else {
+            let span = path.span;
+            Ok(Spanned::new(ExprKind::Path(path), span))
+        }
+    }
+
+    fn parse_block_expression(&mut self) -> Result<Expr, FrontendDiagnostic> {
+        let block = self.parse_block()?;
+        let span = block.span;
+        Ok(Spanned::new(ExprKind::Block(block), span))
+    }
+
     fn parse_interpolated_string(&mut self) -> Result<Expr, FrontendDiagnostic> {
-        let start_token = self.expect(Tag::InterpolationStart)?;
-        let TokenKind::InterpolationStart(value) = start_token.kind else {
-            unreachable!("tag and token kind disagree")
-        };
-        let start = start_token.span.start;
-        let saved = self.enter(false);
+        let first = self.expect(Tag::InterpolationStart)?;
+        let start = first.span.start;
         let mut parts = vec![InterpolationPart::String(StringValue {
-            span: start_token.span,
-            value,
+            span: first.span,
+            value: first.text,
         })];
-        loop {
-            parts.push(InterpolationPart::Expression(Box::new(self.parse_expr()?)));
-            if self.at(Tag::InterpolationMiddle) {
-                let token = self.bump();
-                let TokenKind::InterpolationMiddle(value) = token.kind else {
-                    unreachable!("tag and token kind disagree")
-                };
+        let end = self.with_newlines(false, |parser| {
+            loop {
+                parts.push(InterpolationPart::Expression(Box::new(
+                    parser.parse_expr()?,
+                )));
+                if !parser.at(Tag::InterpolationMiddle) && !parser.at(Tag::InterpolationEnd) {
+                    return Err(parser.unexpected(vec![
+                        Tag::InterpolationMiddle.expected(),
+                        Tag::InterpolationEnd.expected(),
+                    ]));
+                }
+                let token = parser.bump();
                 parts.push(InterpolationPart::String(StringValue {
                     span: token.span,
-                    value,
+                    value: token.text,
                 }));
-                continue;
+                if token.tag == Tag::InterpolationEnd {
+                    return Ok(token.span.end);
+                }
             }
-            if !self.at(Tag::InterpolationEnd) {
-                return Err(self.unexpected(vec![
-                    Tag::InterpolationMiddle.expected(),
-                    Tag::InterpolationEnd.expected(),
-                ]));
-            }
-            let token = self.bump();
-            let TokenKind::InterpolationEnd(value) = token.kind else {
-                unreachable!("tag and token kind disagree")
-            };
-            let end = token.span.end;
-            parts.push(InterpolationPart::String(StringValue {
-                span: token.span,
-                value,
-            }));
-            self.newlines = saved;
-            return Ok(Spanned::new(
-                ExprKind::InterpolatedString(parts),
-                Span::new(start, end),
-            ));
-        }
+        })?;
+        Ok(Spanned::new(
+            ExprKind::InterpolatedString(parts),
+            Span::new(start, end),
+        ))
     }
 
     fn parse_named_construct(&mut self, path: Path) -> Result<Expr, FrontendDiagnostic> {
         let start = path.span.start;
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(false);
-        let mut entries = Vec::new();
-        if self.eat(Tag::DotDot).is_some() {
-            let entry_start = self.previous_span().start;
-            let value = self.parse_expr()?;
-            entries.push(ConstructEntry {
-                span: Span::new(entry_start, value.span.end),
-                kind: ConstructEntryKind::Spread(value),
-            });
-            if self.eat(Tag::Comma).is_some() && !self.at(Tag::RBrace) {
-                loop {
-                    entries.push(self.parse_construct_field()?);
-                    if self.eat(Tag::Comma).is_none() || self.at(Tag::RBrace) {
-                        break;
-                    }
+        let (entries, braces) = self.enclosed(Tag::LBrace, Tag::RBrace, false, |parser| {
+            let mut entries = Vec::new();
+            if let Some(dots) = parser.eat(Tag::DotDot) {
+                let value = parser.parse_expr()?;
+                entries.push(ConstructEntry {
+                    span: Span::new(dots.span.start, value.span.end),
+                    kind: ConstructEntryKind::Spread(value),
+                });
+                if parser.eat(Tag::Comma).is_none() {
+                    return Ok(entries);
                 }
             }
-        } else if !self.at(Tag::RBrace) {
-            loop {
-                entries.push(self.parse_construct_field()?);
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RBrace) {
-                    break;
-                }
-            }
-        }
-        let end = self.expect(Tag::RBrace)?.span.end;
-        self.newlines = saved;
+            entries.extend(parser.comma_separated(Tag::RBrace, Self::parse_construct_field)?);
+            Ok(entries)
+        })?;
         Ok(Spanned::new(
             ExprKind::NamedConstruct { path, entries },
-            Span::new(start, end),
+            Span::new(start, braces.end),
         ))
     }
 
@@ -1467,55 +1276,25 @@ impl Parser {
     }
 
     fn parse_list_literal(&mut self) -> Result<Expr, FrontendDiagnostic> {
-        let start = self.expect(Tag::LBracket)?.span.start;
-        let saved = self.enter(false);
-        let mut elements = Vec::new();
-        if !self.at(Tag::RBracket) {
-            loop {
-                elements.push(self.parse_expr()?);
-                if self.eat(Tag::Comma).is_none() || self.at(Tag::RBracket) {
-                    break;
-                }
-            }
-        }
-        let end = self.expect(Tag::RBracket)?.span.end;
-        self.newlines = saved;
-        Ok(Spanned::new(
-            ExprKind::List(elements),
-            Span::new(start, end),
-        ))
+        let (elements, span) = self.delimited(Tag::LBracket, Tag::RBracket, Self::parse_expr)?;
+        Ok(Spanned::new(ExprKind::List(elements), span))
     }
 
     fn parse_parenthesized_or_tuple(&mut self) -> Result<Expr, FrontendDiagnostic> {
-        let start = self.expect(Tag::LParen)?.span.start;
-        let saved = self.enter(false);
-        if let Some(close) = self.eat(Tag::RParen) {
-            self.newlines = saved;
-            return Ok(Spanned::new(
-                ExprKind::Unit,
-                Span::new(start, close.span.end),
-            ));
-        }
-        let first = self.parse_expr()?;
-        if self.eat(Tag::Comma).is_none() {
-            let end = self.expect(Tag::RParen)?.span.end;
-            self.newlines = saved;
-            return Ok(Spanned::new(
-                ExprKind::Parenthesized(Box::new(first)),
-                Span::new(start, end),
-            ));
-        }
-        let second = self.parse_expr()?;
-        let mut elements = vec![first, second];
-        while self.eat(Tag::Comma).is_some() && !self.at(Tag::RParen) {
-            elements.push(self.parse_expr()?);
-        }
-        let end = self.expect(Tag::RParen)?.span.end;
-        self.newlines = saved;
-        Ok(Spanned::new(
-            ExprKind::Tuple(elements),
-            Span::new(start, end),
-        ))
+        let (kind, span) = self.enclosed(Tag::LParen, Tag::RParen, false, |parser| {
+            if parser.at(Tag::RParen) {
+                return Ok(ExprKind::Unit);
+            }
+            let first = parser.parse_expr()?;
+            if parser.eat(Tag::Comma).is_none() {
+                return Ok(ExprKind::Parenthesized(Box::new(first)));
+            }
+            let rest = parser.comma_separated1(Tag::RParen, Self::parse_expr)?;
+            Ok(ExprKind::Tuple(
+                std::iter::once(first).chain(rest).collect(),
+            ))
+        })?;
+        Ok(Spanned::new(kind, span))
     }
 
     fn parse_if_expression(&mut self) -> Result<Expr, FrontendDiagnostic> {
@@ -1526,9 +1305,7 @@ impl Parser {
             if self.at(Tag::If) {
                 Some(Box::new(self.parse_if_expression()?))
             } else {
-                let block = self.parse_block()?;
-                let span = block.span;
-                Some(Box::new(Spanned::new(ExprKind::Block(block), span)))
+                Some(Box::new(self.parse_block_expression()?))
             }
         } else {
             None
@@ -1557,92 +1334,70 @@ impl Parser {
     }
 
     fn parse_match_body(&mut self) -> Result<(Vec<MatchArm>, Span), FrontendDiagnostic> {
-        let start = self.expect(Tag::LBrace)?.span.start;
-        let saved = self.enter(true);
-        let mut arms = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::RBrace) {
-                break;
-            }
-            let arm_start = self.current().span.start;
-            let pattern = self.parse_or_pattern()?;
-            let guard = if self.eat(Tag::If).is_some() {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            self.expect(Tag::FatArrow)?;
-            let body = self.parse_expr()?;
-            arms.push(MatchArm {
-                span: Span::new(arm_start, body.span.end),
-                pattern,
-                guard,
-                body,
-            });
-            self.end_item(Tag::RBrace, Tag::Comma)?;
-        }
-        let end = self.expect(Tag::RBrace)?.span.end;
-        self.newlines = saved;
-        Ok((arms, Span::new(start, end)))
+        self.braced_sequence(Tag::Comma, Self::parse_match_arm)
+    }
+
+    fn parse_match_arm(&mut self) -> Result<MatchArm, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let pattern = self.parse_or_pattern()?;
+        let guard = if self.eat(Tag::If).is_some() {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.expect(Tag::FatArrow)?;
+        let body = self.parse_expr()?;
+        Ok(MatchArm {
+            span: Span::new(start, body.span.end),
+            pattern,
+            guard,
+            body,
+        })
     }
 
     fn parse_handle_expression(&mut self) -> Result<Expr, FrontendDiagnostic> {
         let start = self.expect(Tag::Handle)?.span.start;
         let body = self.parse_block()?;
         self.expect(Tag::With)?;
-        self.expect(Tag::LBrace)?;
-        let saved = self.enter(true);
-        let mut handlers = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::RBrace) {
-                break;
-            }
-            let handler_start = self.current().span.start;
-            let effect = self.parse_path(false)?;
-            self.expect(Tag::Dot)?;
-            let operation = self.expect_identifier()?;
-            let parameters = self.parse_parameters(ParameterContext::Handler)?;
-            self.expect(Tag::FatArrow)?;
-            let body = self.parse_expr()?;
-            handlers.push(Handler {
-                span: Span::new(handler_start, body.span.end),
-                effect,
-                operation,
-                parameters,
-                body,
-            });
-            self.end_item(Tag::RBrace, Tag::Comma)?;
-        }
-        let end = self.expect(Tag::RBrace)?.span.end;
-        self.newlines = saved;
+        let (handlers, braces) = self.braced_sequence(Tag::Comma, Self::parse_handler)?;
         Ok(Spanned::new(
             ExprKind::Handle { body, handlers },
-            Span::new(start, end),
+            Span::new(start, braces.end),
         ))
+    }
+
+    fn parse_handler(&mut self) -> Result<Handler, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let effect = self.parse_path(false)?;
+        self.expect(Tag::Dot)?;
+        let operation = self.expect_identifier()?;
+        let parameters = self.parse_parameters(ParameterContext::Handler)?;
+        self.expect(Tag::FatArrow)?;
+        let body = self.parse_expr()?;
+        Ok(Handler {
+            span: Span::new(start, body.span.end),
+            effect,
+            operation,
+            parameters,
+            body,
+        })
     }
 
     fn parse_closure_expression(&mut self) -> Result<Expr, FrontendDiagnostic> {
         let start = self.expect(Tag::Fn)?.span.start;
         let parameters = self.parse_parameters(ParameterContext::Closure)?;
-        let (return_borrow, return_type) = if self.eat(Tag::Arrow).is_some() {
-            (self.parse_borrow(), Some(Box::new(self.parse_type_expr()?)))
-        } else {
-            (None, None)
-        };
-        let effects = if self.eat(Tag::With).is_some() {
-            Some(self.parse_effect_set()?)
-        } else {
-            None
-        };
+        let ReturnClause {
+            borrow: return_borrow,
+            ty: return_type,
+            effects,
+        } = self.parse_return_clause()?;
         let body = self.parse_block()?;
         let end = body.span.end;
         Ok(Spanned::new(
             ExprKind::Closure(ClosureExpression {
                 parameters,
                 return_borrow,
-                return_type,
+                return_type: return_type.map(Box::new),
                 effects,
                 body,
             }),
@@ -1662,35 +1417,26 @@ impl Parser {
     }
 
     fn parse_block_level(&mut self) -> Result<Block, FrontendDiagnostic> {
-        let start = self.expect(Tag::LBrace)?.span.start;
-        let saved = self.enter(true);
-        let mut statements = Vec::new();
-        loop {
-            self.at_item_start = true;
-            if self.at(Tag::RBrace) {
-                break;
-            }
-            if self.at(Tag::Eof) {
-                return Err(self.unexpected(vec![Tag::RBrace.expected()]));
-            }
-            // Keep the keyword statements' temporaries out of the recursive
-            // expression path.
-            let statement = if self.at_keyword_statement() {
-                self.parse_keyword_statement()?
-            } else {
-                self.parse_expression_statement()?
-            };
-            statements.push(statement);
-            self.end_item(Tag::RBrace, Tag::Semicolon)?;
-        }
-        let end = self.expect(Tag::RBrace)?.span.end;
-        self.newlines = saved;
+        let (mut statements, span) = self.braced_sequence(Tag::Semicolon, Self::parse_statement)?;
         let tail = take_tail(&mut statements);
         Ok(Block {
-            span: Span::new(start, end),
+            span,
             statements,
             tail,
         })
+    }
+
+    fn parse_statement(&mut self) -> Result<Statement, FrontendDiagnostic> {
+        if self.at(Tag::Eof) {
+            return Err(self.unexpected(vec![Tag::RBrace.expected()]));
+        }
+        // Keep the keyword statements' temporaries out of the recursive
+        // expression path.
+        if self.at_keyword_statement() {
+            self.parse_keyword_statement()
+        } else {
+            self.parse_expression_statement()
+        }
     }
 
     fn at_keyword_statement(&self) -> bool {
@@ -1816,22 +1562,14 @@ impl Parser {
 
     fn parse_for_statement(&mut self) -> Result<StatementKind, FrontendDiagnostic> {
         self.expect(Tag::For)?;
-        let binding = if self.eat(Tag::LParen).is_some() {
-            let tuple_start = self.previous_span().start;
-            let saved = self.enter(false);
-            let first = self.expect_identifier()?;
-            self.expect(Tag::Comma)?;
-            let second = self.expect_identifier()?;
-            let mut names = vec![first, second];
-            while self.eat(Tag::Comma).is_some() && !self.at(Tag::RParen) {
-                names.push(self.expect_identifier()?);
-            }
-            let tuple_end = self.expect(Tag::RParen)?.span.end;
-            self.newlines = saved;
-            ForBinding::Tuple {
-                span: Span::new(tuple_start, tuple_end),
-                names,
-            }
+        let binding = if self.at(Tag::LParen) {
+            let (names, span) = self.enclosed(Tag::LParen, Tag::RParen, false, |parser| {
+                let first = parser.expect_identifier()?;
+                parser.expect(Tag::Comma)?;
+                let rest = parser.comma_separated1(Tag::RParen, Self::expect_identifier)?;
+                Ok(std::iter::once(first).chain(rest).collect())
+            })?;
+            ForBinding::Tuple { span, names }
         } else {
             ForBinding::Name(self.expect_identifier()?)
         };
@@ -1864,94 +1602,36 @@ impl Parser {
     }
 
     fn parse_pattern_level(&mut self) -> Result<Pattern, FrontendDiagnostic> {
-        let token = self.current().clone();
-        match token.kind {
-            TokenKind::Ident(ref text)
-                if text == "_"
-                    && !matches!(self.nth_tag(1), Tag::ColonColon | Tag::LParen | Tag::LBrace) =>
-            {
-                self.bump();
-                Ok(Spanned::new(PatternKind::Wildcard, token.span))
-            }
-            TokenKind::Integer(value) => {
-                self.bump();
-                Ok(Spanned::new(PatternKind::Integer(value), token.span))
-            }
-            TokenKind::Float(value) => {
-                self.bump();
-                Ok(Spanned::new(PatternKind::Float(value), token.span))
-            }
-            TokenKind::String(value) => {
-                self.bump();
-                Ok(Spanned::new(PatternKind::String(value), token.span))
-            }
-            TokenKind::True | TokenKind::False => {
-                self.bump();
-                Ok(Spanned::new(
-                    PatternKind::Boolean(token.kind.tag() == Tag::True),
-                    token.span,
-                ))
-            }
-            TokenKind::Ident(_) | TokenKind::Super => self.parse_path_pattern(),
-            TokenKind::LParen => self.parse_tuple_pattern(),
-            _ => Err(self.unexpected(pattern_expectations())),
+        match pattern_parser(self.current_tag()) {
+            Some(parse) => parse(self),
+            None => Err(self.unexpected(pattern_expectations())),
         }
+    }
+
+    fn parse_identifier_pattern(&mut self) -> Result<Pattern, FrontendDiagnostic> {
+        if self.at_contextual("_")
+            && !matches!(self.nth_tag(1), Tag::ColonColon | Tag::LParen | Tag::LBrace)
+        {
+            let token = self.bump();
+            return Ok(Spanned::new(PatternKind::Wildcard, token.span));
+        }
+        self.parse_path_pattern()
     }
 
     fn parse_path_pattern(&mut self) -> Result<Pattern, FrontendDiagnostic> {
         let path = self.parse_path(false)?;
         let start = path.span.start;
-        let fields = if self.eat(Tag::LParen).is_some() {
-            let saved = self.enter(false);
-            let mut patterns = vec![self.parse_pattern()?];
-            while self.eat(Tag::Comma).is_some() && !self.at(Tag::RParen) {
-                patterns.push(self.parse_pattern()?);
-            }
-            self.expect(Tag::RParen)?;
-            self.newlines = saved;
+        let fields = if self.at(Tag::LParen) {
+            let (patterns, _) = self.delimited1(Tag::LParen, Tag::RParen, Self::parse_pattern)?;
             Some(PatternFields::Positional(patterns))
         } else if self.at(Tag::LBrace) && !self.line_break_here() {
-            self.bump();
-            let saved = self.enter(false);
-            let mut named_fields = Vec::new();
-            let mut rest = None;
-            if self.eat(Tag::DotDot).is_some() {
-                rest = Some(self.previous_span());
-                self.eat(Tag::Comma);
-            } else if !self.at(Tag::RBrace) {
-                loop {
-                    let field_start = self.current().span.start;
-                    let name = self.expect_identifier()?;
-                    let pattern = if self.eat(Tag::Colon).is_some() {
-                        Some(self.parse_pattern()?)
-                    } else {
-                        None
-                    };
-                    let field_end = pattern.as_ref().map_or(name.span.end, |item| item.span.end);
-                    named_fields.push(NamedPatternField {
-                        span: Span::new(field_start, field_end),
-                        name,
-                        pattern,
-                    });
-                    if self.eat(Tag::Comma).is_none() {
-                        break;
-                    }
-                    if self.eat(Tag::DotDot).is_some() {
-                        rest = Some(self.previous_span());
-                        self.eat(Tag::Comma);
-                        break;
-                    }
-                    if self.at(Tag::RBrace) {
-                        break;
-                    }
-                }
-            }
-            self.expect(Tag::RBrace)?;
-            self.newlines = saved;
-            Some(PatternFields::Named {
-                fields: named_fields,
-                rest,
-            })
+            let ((fields, rest), _) = self.enclosed(
+                Tag::LBrace,
+                Tag::RBrace,
+                false,
+                Self::parse_named_pattern_fields,
+            )?;
+            Some(PatternFields::Named { fields, rest })
         } else {
             None
         };
@@ -1961,50 +1641,175 @@ impl Parser {
         ))
     }
 
-    fn parse_tuple_pattern(&mut self) -> Result<Pattern, FrontendDiagnostic> {
-        let start = self.expect(Tag::LParen)?.span.start;
-        let saved = self.enter(false);
-        let first = self.parse_pattern()?;
-        self.expect(Tag::Comma)?;
-        let second = self.parse_pattern()?;
-        let mut patterns = vec![first, second];
-        while self.eat(Tag::Comma).is_some() && !self.at(Tag::RParen) {
-            patterns.push(self.parse_pattern()?);
+    /// The named fields of a pattern and the span of its `..`, if any.
+    fn parse_named_pattern_fields(
+        &mut self,
+    ) -> Result<(Vec<NamedPatternField>, Option<Span>), FrontendDiagnostic> {
+        let mut fields = Vec::new();
+        loop {
+            if let Some(rest) = self.eat(Tag::DotDot) {
+                self.eat(Tag::Comma);
+                return Ok((fields, Some(rest.span)));
+            }
+            if self.at(Tag::RBrace) {
+                return Ok((fields, None));
+            }
+            fields.push(self.parse_named_pattern_field()?);
+            if self.eat(Tag::Comma).is_none() {
+                return Ok((fields, None));
+            }
         }
-        let end = self.expect(Tag::RParen)?.span.end;
-        self.newlines = saved;
-        Ok(Spanned::new(
-            PatternKind::Tuple(patterns),
-            Span::new(start, end),
-        ))
+    }
+
+    fn parse_named_pattern_field(&mut self) -> Result<NamedPatternField, FrontendDiagnostic> {
+        let start = self.current().span.start;
+        let name = self.expect_identifier()?;
+        let pattern = if self.eat(Tag::Colon).is_some() {
+            Some(self.parse_pattern()?)
+        } else {
+            None
+        };
+        let end = pattern.as_ref().map_or(name.span.end, |item| item.span.end);
+        Ok(NamedPatternField {
+            span: Span::new(start, end),
+            name,
+            pattern,
+        })
+    }
+
+    fn parse_tuple_pattern(&mut self) -> Result<Pattern, FrontendDiagnostic> {
+        let (patterns, span) = self.enclosed(Tag::LParen, Tag::RParen, false, |parser| {
+            let first = parser.parse_pattern()?;
+            parser.expect(Tag::Comma)?;
+            let rest = parser.comma_separated1(Tag::RParen, Self::parse_pattern)?;
+            Ok(std::iter::once(first).chain(rest).collect())
+        })?;
+        Ok(Spanned::new(PatternKind::Tuple(patterns), span))
     }
 
     fn expect_identifier(&mut self) -> Result<Identifier, FrontendDiagnostic> {
         let token = self.expect(Tag::Ident)?;
-        let TokenKind::Ident(text) = token.kind else {
-            unreachable!("tag and token kind disagree")
-        };
         Ok(Identifier {
-            text,
+            text: token.text,
             span: token.span,
         })
     }
 
     fn expect_integer(&mut self) -> Result<StringValue, FrontendDiagnostic> {
         let token = self.expect(Tag::Integer)?;
-        let TokenKind::Integer(value) = token.kind else {
-            unreachable!("tag and token kind disagree")
-        };
         Ok(StringValue {
             span: token.span,
-            value,
+            value: token.text,
         })
     }
 
-    /// Enters a construct where line breaks are or are not significant and
-    /// returns the previous setting, which the construct restores at its end.
-    fn enter(&mut self, newlines: bool) -> bool {
-        std::mem::replace(&mut self.newlines, newlines)
+    /// Runs `parse` in a construct where line breaks are or are not
+    /// significant, then restores the enclosing setting.
+    fn with_newlines<T>(&mut self, newlines: bool, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.newlines, newlines);
+        let result = parse(self);
+        self.newlines = saved;
+        result
+    }
+
+    /// Parses `open`, then `inner` and `close` with line breaks significant
+    /// or not, and returns what `inner` parsed with the span from `open` to
+    /// `close`.
+    fn enclosed<T>(
+        &mut self,
+        open: Tag,
+        close: Tag,
+        newlines: bool,
+        inner: impl FnOnce(&mut Self) -> Result<T, FrontendDiagnostic>,
+    ) -> Result<(T, Span), FrontendDiagnostic> {
+        let start = self.expect(open)?.span.start;
+        self.with_newlines(newlines, |parser| {
+            let value = inner(parser)?;
+            let end = parser.expect(close)?.span.end;
+            Ok((value, Span::new(start, end)))
+        })
+    }
+
+    /// Parses `open`, any number of `item`s separated by `,` and `close`, with
+    /// line breaks insignificant.
+    fn delimited<T>(
+        &mut self,
+        open: Tag,
+        close: Tag,
+        item: impl FnMut(&mut Self) -> Result<T, FrontendDiagnostic>,
+    ) -> Result<(Vec<T>, Span), FrontendDiagnostic> {
+        self.enclosed(open, close, false, |parser| {
+            parser.comma_separated(close, item)
+        })
+    }
+
+    /// Like [`Self::delimited`], with at least one item.
+    fn delimited1<T>(
+        &mut self,
+        open: Tag,
+        close: Tag,
+        item: impl FnMut(&mut Self) -> Result<T, FrontendDiagnostic>,
+    ) -> Result<(Vec<T>, Span), FrontendDiagnostic> {
+        self.enclosed(open, close, false, |parser| {
+            parser.comma_separated1(close, item)
+        })
+    }
+
+    /// Parses any number of `item`s separated by `,` up to `close`, allowing
+    /// a trailing `,`.
+    fn comma_separated<T>(
+        &mut self,
+        close: Tag,
+        item: impl FnMut(&mut Self) -> Result<T, FrontendDiagnostic>,
+    ) -> Result<Vec<T>, FrontendDiagnostic> {
+        if self.at(close) {
+            return Ok(Vec::new());
+        }
+        self.comma_separated1(close, item)
+    }
+
+    /// Like [`Self::comma_separated`], with at least one item.
+    fn comma_separated1<T>(
+        &mut self,
+        close: Tag,
+        mut item: impl FnMut(&mut Self) -> Result<T, FrontendDiagnostic>,
+    ) -> Result<Vec<T>, FrontendDiagnostic> {
+        let mut items = vec![item(self)?];
+        while self.eat(Tag::Comma).is_some() && !self.at(close) {
+            items.push(item(self)?);
+        }
+        Ok(items)
+    }
+
+    /// Parses `{`, a statement sequence of `item`s separated by line breaks
+    /// or `separator`, and `}`.
+    fn braced_sequence<T>(
+        &mut self,
+        separator: Tag,
+        item: impl FnMut(&mut Self) -> Result<T, FrontendDiagnostic>,
+    ) -> Result<(Vec<T>, Span), FrontendDiagnostic> {
+        self.enclosed(Tag::LBrace, Tag::RBrace, true, |parser| {
+            parser.sequence(Tag::RBrace, separator, item)
+        })
+    }
+
+    /// Parses a statement sequence of `item`s up to `close`, separated by line
+    /// breaks or `separator`.
+    fn sequence<T>(
+        &mut self,
+        close: Tag,
+        separator: Tag,
+        mut item: impl FnMut(&mut Self) -> Result<T, FrontendDiagnostic>,
+    ) -> Result<Vec<T>, FrontendDiagnostic> {
+        let mut items = Vec::new();
+        loop {
+            self.at_item_start = true;
+            if self.at(close) {
+                return Ok(items);
+            }
+            items.push(item(self)?);
+            self.end_item(close, separator)?;
+        }
     }
 
     /// Whether a significant line break separates the current token from the
@@ -2023,7 +1828,7 @@ impl Parser {
     }
 
     fn at_contextual(&self, spelling: &str) -> bool {
-        matches!(&self.current().kind, TokenKind::Ident(text) if text == spelling)
+        self.at(Tag::Ident) && self.current().text == spelling
     }
 
     fn at(&self, tag: Tag) -> bool {
@@ -2031,13 +1836,13 @@ impl Parser {
     }
 
     fn current_tag(&self) -> Tag {
-        self.current().kind.tag()
+        self.current().tag
     }
 
     fn nth_tag(&self, distance: usize) -> Tag {
         self.tokens
             .get(self.index + distance)
-            .map_or(Tag::Eof, |token| token.kind.tag())
+            .map_or(Tag::Eof, |token| token.tag)
     }
 
     fn current(&self) -> &Token {
@@ -2050,7 +1855,7 @@ impl Parser {
             && token.newline_before
             && !self.at_item_start
             && self.layout_error.is_none()
-            && !continues_line(self.previous_tag(), token.kind.tag())
+            && !continues_line(self.previous_tag(), token.tag)
         {
             self.layout_error = Some(FrontendDiagnostic::layout(
                 token.span,
@@ -2058,7 +1863,7 @@ impl Parser {
             ));
         }
         self.at_item_start = false;
-        if token.kind.tag() != Tag::Eof {
+        if token.tag != Tag::Eof {
             self.index += 1;
         }
         token
@@ -2083,15 +1888,11 @@ impl Parser {
     fn previous_tag(&self) -> Tag {
         self.index
             .checked_sub(1)
-            .map_or(Tag::Eof, |index| self.tokens[index].kind.tag())
-    }
-
-    fn previous_span(&self) -> Span {
-        self.tokens[self.index - 1].span
+            .map_or(Tag::Eof, |index| self.tokens[index].tag)
     }
 
     fn previous_end(&self) -> usize {
-        self.previous_span().end
+        self.tokens[self.index - 1].span.end
     }
 }
 
@@ -2246,42 +2047,86 @@ fn type_expectations() -> Vec<ExpectedToken> {
     ]
 }
 
+/// The tokens that start an expression: the `&` of a borrow, a unary
+/// operator, or the start of a primary expression.
 fn expression_expectations() -> Vec<ExpectedToken> {
-    vec![
-        Tag::Minus.expected(),
-        Tag::Bang.expected(),
-        Tag::Amp.expected(),
-        Tag::Integer.expected(),
-        Tag::Float.expected(),
-        Tag::String.expected(),
-        Tag::RawString.expected(),
-        Tag::InterpolationStart.expected(),
-        Tag::True.expected(),
-        Tag::False.expected(),
-        Tag::Ident.expected(),
-        Tag::Super.expected(),
-        Tag::LBracket.expected(),
-        Tag::LParen.expected(),
-        Tag::LBrace.expected(),
-        Tag::If.expected(),
-        Tag::Match.expected(),
-        Tag::Handle.expected(),
-        Tag::Fn.expected(),
-        Tag::Unsafe.expected(),
-    ]
+    Tag::all()
+        .filter(|&tag| {
+            tag == Tag::Amp || unary_operator(tag).is_some() || primary_parser(tag).is_some()
+        })
+        .map(Tag::expected)
+        .collect()
 }
 
 fn pattern_expectations() -> Vec<ExpectedToken> {
-    vec![
-        Tag::Integer.expected(),
-        Tag::Float.expected(),
-        Tag::String.expected(),
-        Tag::True.expected(),
-        Tag::False.expected(),
-        Tag::Ident.expected(),
-        Tag::Super.expected(),
-        Tag::LParen.expected(),
-    ]
+    Tag::all()
+        .filter(|&tag| pattern_parser(tag).is_some())
+        .map(Tag::expected)
+        .collect()
+}
+
+type PrimaryParser = fn(&mut Parser, bool) -> Result<Expr, FrontendDiagnostic>;
+
+/// How a primary expression that starts with `tag` is parsed, if one can;
+/// the `bool` is whether a path may begin a named construction.
+fn primary_parser(tag: Tag) -> Option<PrimaryParser> {
+    let parse: PrimaryParser = match tag {
+        Tag::Integer => |parser, _| Ok(parser.literal(ExprKind::Integer)),
+        Tag::Float => |parser, _| Ok(parser.literal(ExprKind::Float)),
+        Tag::String => |parser, _| Ok(parser.literal(ExprKind::String)),
+        Tag::RawString => |parser, _| {
+            Ok(parser.literal(|value| ExprKind::RawString {
+                value,
+                delimiter: RawStringDelimiter::Quote,
+            }))
+        },
+        Tag::HashRawString => |parser, _| {
+            Ok(parser.literal(|value| ExprKind::RawString {
+                value,
+                delimiter: RawStringDelimiter::HashQuote,
+            }))
+        },
+        Tag::InterpolationStart => |parser, _| parser.parse_interpolated_string(),
+        Tag::True => |parser, _| Ok(parser.literal(|_| ExprKind::Boolean(true))),
+        Tag::False => |parser, _| Ok(parser.literal(|_| ExprKind::Boolean(false))),
+        Tag::Ident | Tag::Super => Parser::parse_path_expression,
+        Tag::LBracket => |parser, _| parser.parse_list_literal(),
+        Tag::LParen => |parser, _| parser.parse_parenthesized_or_tuple(),
+        Tag::LBrace => |parser, _| parser.parse_block_expression(),
+        Tag::If => |parser, _| parser.parse_if_expression(),
+        Tag::Match => |parser, _| parser.parse_match_expression(),
+        Tag::Handle => |parser, _| parser.parse_handle_expression(),
+        Tag::Fn => |parser, _| parser.parse_closure_expression(),
+        Tag::Unsafe => |parser, _| parser.parse_unsafe_expression(),
+        _ => return None,
+    };
+    Some(parse)
+}
+
+type PatternParser = fn(&mut Parser) -> Result<Pattern, FrontendDiagnostic>;
+
+/// How a pattern that starts with `tag` is parsed, if one can.
+fn pattern_parser(tag: Tag) -> Option<PatternParser> {
+    let parse: PatternParser = match tag {
+        Tag::Integer => |parser| Ok(parser.literal(PatternKind::Integer)),
+        Tag::Float => |parser| Ok(parser.literal(PatternKind::Float)),
+        Tag::String => |parser| Ok(parser.literal(PatternKind::String)),
+        Tag::True => |parser| Ok(parser.literal(|_| PatternKind::Boolean(true))),
+        Tag::False => |parser| Ok(parser.literal(|_| PatternKind::Boolean(false))),
+        Tag::Ident => Parser::parse_identifier_pattern,
+        Tag::Super => Parser::parse_path_pattern,
+        Tag::LParen => Parser::parse_tuple_pattern,
+        _ => return None,
+    };
+    Some(parse)
+}
+
+fn unary_operator(tag: Tag) -> Option<UnaryOperator> {
+    Some(match tag {
+        Tag::Minus => UnaryOperator::Negate,
+        Tag::Bang => UnaryOperator::Not,
+        _ => return None,
+    })
 }
 
 fn binary_operator(tag: Tag) -> Option<(BinaryOperator, u8)> {

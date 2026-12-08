@@ -1,106 +1,31 @@
-use crate::ast::{RawStringDelimiter, Span};
+use crate::ast::Span;
 use crate::diagnostic::{
     ExpectedToken, FoundToken, FrontendDiagnostic, LexicalDiagnosticKind, TokenClass,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Token {
-    pub(crate) kind: TokenKind,
+    pub(crate) tag: Tag,
     pub(crate) span: Span,
     /// Whether a line break separates this token from the previous one.
     pub(crate) newline_before: bool,
+    /// The name of an identifier, the digits of a number or the decoded
+    /// content of a string segment; empty for every other token.
+    pub(crate) text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TokenKind {
-    Ident(String),
-    Integer(String),
-    Float(String),
-    String(String),
-    RawString(String, RawStringDelimiter),
-    InterpolationStart(String),
-    InterpolationMiddle(String),
-    InterpolationEnd(String),
-    Fn,
-    Let,
-    Mut,
-    Const,
-    Struct,
-    Enum,
-    Match,
-    Impl,
-    Effect,
-    Handle,
-    With,
-    If,
-    Else,
-    Catch,
-    Return,
-    For,
-    In,
-    Pub,
-    Where,
-    True,
-    False,
-    Trait,
-    While,
-    Break,
-    Continue,
-    Loop,
-    Use,
-    As,
-    Extern,
-    Mod,
-    Super,
-    Requires,
-    Unsafe,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Percent,
-    EqualEqual,
-    BangEqual,
-    Less,
-    Greater,
-    LessEqual,
-    GreaterEqual,
-    AndAnd,
-    OrOr,
-    Bang,
-    Pipe,
-    Amp,
-    Equal,
-    PlusEqual,
-    MinusEqual,
-    StarEqual,
-    SlashEqual,
-    PercentEqual,
-    DotDot,
-    DotDotEqual,
-    Dot,
-    ColonColon,
-    Arrow,
-    FatArrow,
-    LParen,
-    RParen,
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-    Comma,
-    Colon,
-    Semicolon,
-    Eof,
-}
-
+/// The kind of a token. The tags are declared in the order of
+/// [`TEXT_TOKENS`], then of [`FIXED_TOKENS`], then `Eof`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tag {
     Ident,
     Integer,
     Float,
     String,
+    /// A raw string between `r"` and `"`.
     RawString,
+    /// A raw string between `r#"` and `"#`.
+    HashRawString,
     InterpolationStart,
     InterpolationMiddle,
     InterpolationEnd,
@@ -177,205 +102,181 @@ pub(crate) enum Tag {
     Eof,
 }
 
-impl TokenKind {
-    pub(crate) const fn tag(&self) -> Tag {
-        match self {
-            Self::Ident(_) => Tag::Ident,
-            Self::Integer(_) => Tag::Integer,
-            Self::Float(_) => Tag::Float,
-            Self::String(_) => Tag::String,
-            Self::RawString(_, _) => Tag::RawString,
-            Self::InterpolationStart(_) => Tag::InterpolationStart,
-            Self::InterpolationMiddle(_) => Tag::InterpolationMiddle,
-            Self::InterpolationEnd(_) => Tag::InterpolationEnd,
-            Self::Fn => Tag::Fn,
-            Self::Let => Tag::Let,
-            Self::Mut => Tag::Mut,
-            Self::Const => Tag::Const,
-            Self::Struct => Tag::Struct,
-            Self::Enum => Tag::Enum,
-            Self::Match => Tag::Match,
-            Self::Impl => Tag::Impl,
-            Self::Effect => Tag::Effect,
-            Self::Handle => Tag::Handle,
-            Self::With => Tag::With,
-            Self::If => Tag::If,
-            Self::Else => Tag::Else,
-            Self::Catch => Tag::Catch,
-            Self::Return => Tag::Return,
-            Self::For => Tag::For,
-            Self::In => Tag::In,
-            Self::Pub => Tag::Pub,
-            Self::Where => Tag::Where,
-            Self::True => Tag::True,
-            Self::False => Tag::False,
-            Self::Trait => Tag::Trait,
-            Self::While => Tag::While,
-            Self::Break => Tag::Break,
-            Self::Continue => Tag::Continue,
-            Self::Loop => Tag::Loop,
-            Self::Use => Tag::Use,
-            Self::As => Tag::As,
-            Self::Extern => Tag::Extern,
-            Self::Mod => Tag::Mod,
-            Self::Super => Tag::Super,
-            Self::Requires => Tag::Requires,
-            Self::Unsafe => Tag::Unsafe,
-            Self::Plus => Tag::Plus,
-            Self::Minus => Tag::Minus,
-            Self::Star => Tag::Star,
-            Self::Slash => Tag::Slash,
-            Self::Percent => Tag::Percent,
-            Self::EqualEqual => Tag::EqualEqual,
-            Self::BangEqual => Tag::BangEqual,
-            Self::Less => Tag::Less,
-            Self::Greater => Tag::Greater,
-            Self::LessEqual => Tag::LessEqual,
-            Self::GreaterEqual => Tag::GreaterEqual,
-            Self::AndAnd => Tag::AndAnd,
-            Self::OrOr => Tag::OrOr,
-            Self::Bang => Tag::Bang,
-            Self::Pipe => Tag::Pipe,
-            Self::Amp => Tag::Amp,
-            Self::Equal => Tag::Equal,
-            Self::PlusEqual => Tag::PlusEqual,
-            Self::MinusEqual => Tag::MinusEqual,
-            Self::StarEqual => Tag::StarEqual,
-            Self::SlashEqual => Tag::SlashEqual,
-            Self::PercentEqual => Tag::PercentEqual,
-            Self::DotDot => Tag::DotDot,
-            Self::DotDotEqual => Tag::DotDotEqual,
-            Self::Dot => Tag::Dot,
-            Self::ColonColon => Tag::ColonColon,
-            Self::Arrow => Tag::Arrow,
-            Self::FatArrow => Tag::FatArrow,
-            Self::LParen => Tag::LParen,
-            Self::RParen => Tag::RParen,
-            Self::LBrace => Tag::LBrace,
-            Self::RBrace => Tag::RBrace,
-            Self::LBracket => Tag::LBracket,
-            Self::RBracket => Tag::RBracket,
-            Self::Comma => Tag::Comma,
-            Self::Colon => Tag::Colon,
-            Self::Semicolon => Tag::Semicolon,
-            Self::Eof => Tag::Eof,
-        }
+/// The tags of the tokens that carry text, with their classes.
+const TEXT_TOKENS: &[(Tag, TokenClass)] = &[
+    (Tag::Ident, TokenClass::Identifier),
+    (Tag::Integer, TokenClass::IntegerLiteral),
+    (Tag::Float, TokenClass::FloatLiteral),
+    (Tag::String, TokenClass::StringLiteral),
+    (Tag::RawString, TokenClass::RawStringLiteral),
+    (Tag::HashRawString, TokenClass::RawStringLiteral),
+    (Tag::InterpolationStart, TokenClass::InterpolatedStringStart),
+    (
+        Tag::InterpolationMiddle,
+        TokenClass::InterpolatedStringMiddle,
+    ),
+    (Tag::InterpolationEnd, TokenClass::InterpolatedStringEnd),
+];
+
+/// The tags of the tokens with a fixed spelling, with their spellings: the
+/// keywords, then the punctuation.
+const FIXED_TOKENS: &[(Tag, &str)] = &[
+    (Tag::Fn, "fn"),
+    (Tag::Let, "let"),
+    (Tag::Mut, "mut"),
+    (Tag::Const, "const"),
+    (Tag::Struct, "struct"),
+    (Tag::Enum, "enum"),
+    (Tag::Match, "match"),
+    (Tag::Impl, "impl"),
+    (Tag::Effect, "effect"),
+    (Tag::Handle, "handle"),
+    (Tag::With, "with"),
+    (Tag::If, "if"),
+    (Tag::Else, "else"),
+    (Tag::Catch, "catch"),
+    (Tag::Return, "return"),
+    (Tag::For, "for"),
+    (Tag::In, "in"),
+    (Tag::Pub, "pub"),
+    (Tag::Where, "where"),
+    (Tag::True, "true"),
+    (Tag::False, "false"),
+    (Tag::Trait, "trait"),
+    (Tag::While, "while"),
+    (Tag::Break, "break"),
+    (Tag::Continue, "continue"),
+    (Tag::Loop, "loop"),
+    (Tag::Use, "use"),
+    (Tag::As, "as"),
+    (Tag::Extern, "extern"),
+    (Tag::Mod, "mod"),
+    (Tag::Super, "super"),
+    (Tag::Requires, "requires"),
+    (Tag::Unsafe, "unsafe"),
+    (Tag::Plus, "+"),
+    (Tag::Minus, "-"),
+    (Tag::Star, "*"),
+    (Tag::Slash, "/"),
+    (Tag::Percent, "%"),
+    (Tag::EqualEqual, "=="),
+    (Tag::BangEqual, "!="),
+    (Tag::Less, "<"),
+    (Tag::Greater, ">"),
+    (Tag::LessEqual, "<="),
+    (Tag::GreaterEqual, ">="),
+    (Tag::AndAnd, "&&"),
+    (Tag::OrOr, "||"),
+    (Tag::Bang, "!"),
+    (Tag::Pipe, "|"),
+    (Tag::Amp, "&"),
+    (Tag::Equal, "="),
+    (Tag::PlusEqual, "+="),
+    (Tag::MinusEqual, "-="),
+    (Tag::StarEqual, "*="),
+    (Tag::SlashEqual, "/="),
+    (Tag::PercentEqual, "%="),
+    (Tag::DotDot, ".."),
+    (Tag::DotDotEqual, "..="),
+    (Tag::Dot, "."),
+    (Tag::ColonColon, "::"),
+    (Tag::Arrow, "->"),
+    (Tag::FatArrow, "=>"),
+    (Tag::LParen, "("),
+    (Tag::RParen, ")"),
+    (Tag::LBrace, "{"),
+    (Tag::RBrace, "}"),
+    (Tag::LBracket, "["),
+    (Tag::RBracket, "]"),
+    (Tag::Comma, ","),
+    (Tag::Colon, ":"),
+    (Tag::Semicolon, ";"),
+];
+
+// Every tag but `Eof` has exactly one entry in the two tables, at its
+// position in the declaration order.
+const _: () = {
+    let mut index = 0;
+    while index < TEXT_TOKENS.len() {
+        assert!(TEXT_TOKENS[index].0 as usize == index);
+        index += 1;
     }
+    let mut index = 0;
+    while index < FIXED_TOKENS.len() {
+        assert!(FIXED_TOKENS[index].0 as usize == TEXT_TOKENS.len() + index);
+        index += 1;
+    }
+    assert!(Tag::Eof as usize == TEXT_TOKENS.len() + FIXED_TOKENS.len());
+};
+
+/// For each ASCII byte, the entries of [`FIXED_TOKENS`] whose spellings
+/// start with it, longest first. No byte starts more than four spellings,
+/// or evaluating this fails.
+const FIXED_TOKENS_BY_FIRST_BYTE: [[Option<(Tag, &str)>; 4]; 128] = {
+    let mut table: [[Option<(Tag, &str)>; 4]; 128] = [[None; 4]; 128];
+    let mut index = 0;
+    while index < FIXED_TOKENS.len() {
+        let mut entry = FIXED_TOKENS[index];
+        let candidates = &mut table[entry.1.as_bytes()[0] as usize];
+        let mut slot = 0;
+        while let Some(occupant) = candidates[slot] {
+            if occupant.1.len() < entry.1.len() {
+                candidates[slot] = Some(entry);
+                entry = occupant;
+            }
+            slot += 1;
+        }
+        candidates[slot] = Some(entry);
+        index += 1;
+    }
+    table
+};
+
+/// The entries of [`FIXED_TOKENS`] whose spellings start with `byte`,
+/// longest first.
+fn fixed_tokens_starting_with(byte: u8) -> impl Iterator<Item = (Tag, &'static str)> {
+    FIXED_TOKENS_BY_FIRST_BYTE
+        .get(usize::from(byte))
+        .into_iter()
+        .flatten()
+        .map_while(|&entry| entry)
 }
 
 impl Tag {
-    pub(crate) fn expected(self) -> ExpectedToken {
-        match self {
-            Self::Ident => ExpectedToken::Class(TokenClass::Identifier),
-            Self::Integer => ExpectedToken::Class(TokenClass::IntegerLiteral),
-            Self::Float => ExpectedToken::Class(TokenClass::FloatLiteral),
-            Self::String => ExpectedToken::Class(TokenClass::StringLiteral),
-            Self::RawString => ExpectedToken::Class(TokenClass::RawStringLiteral),
-            Self::InterpolationStart => ExpectedToken::Class(TokenClass::InterpolatedStringStart),
-            Self::InterpolationMiddle => ExpectedToken::Class(TokenClass::InterpolatedStringMiddle),
-            Self::InterpolationEnd => ExpectedToken::Class(TokenClass::InterpolatedStringEnd),
-            Self::Eof => ExpectedToken::Eof,
-            fixed => ExpectedToken::Fixed(fixed.fixed_spelling().to_owned()),
-        }
+    /// Every tag, in declaration order.
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        let text = TEXT_TOKENS.iter().map(|&(tag, _)| tag);
+        let fixed = FIXED_TOKENS.iter().map(|&(tag, _)| tag);
+        text.chain(fixed).chain([Self::Eof])
     }
 
-    pub(crate) const fn fixed_spelling(self) -> &'static str {
-        match self {
-            Self::Fn => "fn",
-            Self::Let => "let",
-            Self::Mut => "mut",
-            Self::Const => "const",
-            Self::Struct => "struct",
-            Self::Enum => "enum",
-            Self::Match => "match",
-            Self::Impl => "impl",
-            Self::Effect => "effect",
-            Self::Handle => "handle",
-            Self::With => "with",
-            Self::If => "if",
-            Self::Else => "else",
-            Self::Catch => "catch",
-            Self::Return => "return",
-            Self::For => "for",
-            Self::In => "in",
-            Self::Pub => "pub",
-            Self::Where => "where",
-            Self::True => "true",
-            Self::False => "false",
-            Self::Trait => "trait",
-            Self::While => "while",
-            Self::Break => "break",
-            Self::Continue => "continue",
-            Self::Loop => "loop",
-            Self::Use => "use",
-            Self::As => "as",
-            Self::Extern => "extern",
-            Self::Mod => "mod",
-            Self::Super => "super",
-            Self::Requires => "requires",
-            Self::Unsafe => "unsafe",
-            Self::Plus => "+",
-            Self::Minus => "-",
-            Self::Star => "*",
-            Self::Slash => "/",
-            Self::Percent => "%",
-            Self::EqualEqual => "==",
-            Self::BangEqual => "!=",
-            Self::Less => "<",
-            Self::Greater => ">",
-            Self::LessEqual => "<=",
-            Self::GreaterEqual => ">=",
-            Self::AndAnd => "&&",
-            Self::OrOr => "||",
-            Self::Bang => "!",
-            Self::Pipe => "|",
-            Self::Amp => "&",
-            Self::Equal => "=",
-            Self::PlusEqual => "+=",
-            Self::MinusEqual => "-=",
-            Self::StarEqual => "*=",
-            Self::SlashEqual => "/=",
-            Self::PercentEqual => "%=",
-            Self::DotDot => "..",
-            Self::DotDotEqual => "..=",
-            Self::Dot => ".",
-            Self::ColonColon => "::",
-            Self::Arrow => "->",
-            Self::FatArrow => "=>",
-            Self::LParen => "(",
-            Self::RParen => ")",
-            Self::LBrace => "{",
-            Self::RBrace => "}",
-            Self::LBracket => "[",
-            Self::RBracket => "]",
-            Self::Comma => ",",
-            Self::Colon => ":",
-            Self::Semicolon => ";",
-            Self::Ident
-            | Self::Integer
-            | Self::Float
-            | Self::String
-            | Self::RawString
-            | Self::InterpolationStart
-            | Self::InterpolationMiddle
-            | Self::InterpolationEnd
-            | Self::Eof => "",
+    pub(crate) fn expected(self) -> ExpectedToken {
+        if let Some(class) = self.class() {
+            ExpectedToken::Class(class)
+        } else if let Some(spelling) = self.spelling() {
+            ExpectedToken::Fixed(spelling.to_owned())
+        } else {
+            ExpectedToken::Eof
         }
     }
 
     pub(crate) fn found(self) -> FoundToken {
-        match self {
-            Self::Ident => FoundToken::Class(TokenClass::Identifier),
-            Self::Integer => FoundToken::Class(TokenClass::IntegerLiteral),
-            Self::Float => FoundToken::Class(TokenClass::FloatLiteral),
-            Self::String => FoundToken::Class(TokenClass::StringLiteral),
-            Self::RawString => FoundToken::Class(TokenClass::RawStringLiteral),
-            Self::InterpolationStart => FoundToken::Class(TokenClass::InterpolatedStringStart),
-            Self::InterpolationMiddle => FoundToken::Class(TokenClass::InterpolatedStringMiddle),
-            Self::InterpolationEnd => FoundToken::Class(TokenClass::InterpolatedStringEnd),
-            Self::Eof => FoundToken::Eof,
-            fixed => FoundToken::Fixed(fixed.fixed_spelling().to_owned()),
+        if let Some(class) = self.class() {
+            FoundToken::Class(class)
+        } else if let Some(spelling) = self.spelling() {
+            FoundToken::Fixed(spelling.to_owned())
+        } else {
+            FoundToken::Eof
         }
+    }
+
+    fn class(self) -> Option<TokenClass> {
+        TEXT_TOKENS.get(self as usize).map(|&(_, class)| class)
+    }
+
+    fn spelling(self) -> Option<&'static str> {
+        let index = (self as usize).checked_sub(TEXT_TOKENS.len())?;
+        FIXED_TOKENS.get(index).map(|&(_, spelling)| spelling)
     }
 }
 
@@ -389,9 +290,10 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, FrontendDiagnostic> {
     };
     lexer.lex_top_level()?;
     lexer.tokens.push(Token {
-        kind: TokenKind::Eof,
+        tag: Tag::Eof,
         span: Span::new(source.len(), source.len()),
         newline_before: lexer.saw_newline,
+        text: String::new(),
     });
     Ok(lexer.tokens)
 }
@@ -430,7 +332,7 @@ impl Lexer<'_> {
                     let start = self.position;
                     self.position += 1;
                     brace_depth += 1;
-                    self.push(TokenKind::LBrace, start);
+                    self.push(Tag::LBrace, start, String::new());
                 }
                 b'}' if brace_depth == 0 => {
                     let segment_start = self.position;
@@ -441,7 +343,7 @@ impl Lexer<'_> {
                     let start = self.position;
                     self.position += 1;
                     brace_depth -= 1;
-                    self.push(TokenKind::RBrace, start);
+                    self.push(Tag::RBrace, start, String::new());
                 }
                 _ => self.lex_token()?,
             }
@@ -452,10 +354,10 @@ impl Lexer<'_> {
         let start = self.position;
 
         if self.starts_with(b"r#\"") {
-            return self.lex_raw_string(RawStringDelimiter::HashQuote);
+            return self.lex_raw_string(Tag::HashRawString, 3, b"\"#");
         }
         if self.starts_with(b"r\"") {
-            return self.lex_raw_string(RawStringDelimiter::Quote);
+            return self.lex_raw_string(Tag::RawString, 2, b"\"");
         }
 
         let byte = self.bytes[start];
@@ -465,8 +367,10 @@ impl Lexer<'_> {
                 self.position += 1;
             }
             let spelling = &self.source[start..self.position];
-            let kind = keyword(spelling).unwrap_or_else(|| TokenKind::Ident(spelling.to_owned()));
-            self.push(kind, start);
+            match keyword(spelling) {
+                Some(tag) => self.push(tag, start, String::new()),
+                None => self.push(Tag::Ident, start, spelling.to_owned()),
+            }
             return Ok(());
         }
         if byte.is_ascii_digit() {
@@ -476,51 +380,22 @@ impl Lexer<'_> {
             return self.lex_cooked_string();
         }
 
-        for (spelling, kind) in MULTI_CHARACTER_TOKENS {
-            if self.starts_with(spelling.as_bytes()) {
-                self.position += spelling.len();
-                self.push(kind.clone(), start);
-                return Ok(());
-            }
-        }
-
-        let kind = match byte {
-            b'+' => TokenKind::Plus,
-            b'-' => TokenKind::Minus,
-            b'*' => TokenKind::Star,
-            b'/' => TokenKind::Slash,
-            b'%' => TokenKind::Percent,
-            b'<' => TokenKind::Less,
-            b'>' => TokenKind::Greater,
-            b'!' => TokenKind::Bang,
-            b'|' => TokenKind::Pipe,
-            b'&' => TokenKind::Amp,
-            b'=' => TokenKind::Equal,
-            b'.' => TokenKind::Dot,
-            b'(' => TokenKind::LParen,
-            b')' => TokenKind::RParen,
-            b'{' => TokenKind::LBrace,
-            b'}' => TokenKind::RBrace,
-            b'[' => TokenKind::LBracket,
-            b']' => TokenKind::RBracket,
-            b',' => TokenKind::Comma,
-            b':' => TokenKind::Colon,
-            b';' => TokenKind::Semicolon,
-            _ => {
-                let width = self.source[start..]
-                    .chars()
-                    .next()
-                    .expect("position is before EOF")
-                    .len_utf8();
-                self.position += width;
-                return Err(FrontendDiagnostic::lexical(
-                    Span::new(start, self.position),
-                    LexicalDiagnosticKind::UnexpectedCharacter,
-                ));
-            }
+        let longest = fixed_tokens_starting_with(byte)
+            .find(|(_, spelling)| self.starts_with(spelling.as_bytes()));
+        let Some((tag, spelling)) = longest else {
+            let width = self.source[start..]
+                .chars()
+                .next()
+                .expect("position is before EOF")
+                .len_utf8();
+            self.position += width;
+            return Err(FrontendDiagnostic::lexical(
+                Span::new(start, self.position),
+                LexicalDiagnosticKind::UnexpectedCharacter,
+            ));
         };
-        self.position += 1;
-        self.push(kind, start);
+        self.position += spelling.len();
+        self.push(tag, start, String::new());
         Ok(())
     }
 
@@ -533,42 +408,38 @@ impl Lexer<'_> {
         let after_dot = self
             .tokens
             .last()
-            .is_some_and(|token| token.kind.tag() == Tag::Dot && token.span.end == start);
+            .is_some_and(|token| token.tag == Tag::Dot && token.span.end == start);
         let is_float = !after_dot
             && self.position + 1 < self.bytes.len()
             && self.bytes[self.position] == b'.'
             && self.bytes[self.position + 1].is_ascii_digit();
-        if is_float {
+        let tag = if is_float {
             self.position += 1;
             while self.position < self.bytes.len() && self.bytes[self.position].is_ascii_digit() {
                 self.position += 1;
             }
-            self.push(
-                TokenKind::Float(self.source[start..self.position].to_owned()),
-                start,
-            );
+            Tag::Float
         } else {
-            self.push(
-                TokenKind::Integer(self.source[start..self.position].to_owned()),
-                start,
-            );
-        }
+            Tag::Integer
+        };
+        self.push(tag, start, self.source[start..self.position].to_owned());
         Ok(())
     }
 
-    fn lex_raw_string(&mut self, delimiter: RawStringDelimiter) -> Result<(), FrontendDiagnostic> {
+    fn lex_raw_string(
+        &mut self,
+        tag: Tag,
+        prefix_length: usize,
+        terminator: &[u8],
+    ) -> Result<(), FrontendDiagnostic> {
         let start = self.position;
-        let (prefix_length, terminator): (usize, &[u8]) = match delimiter {
-            RawStringDelimiter::Quote => (2, b"\""),
-            RawStringDelimiter::HashQuote => (3, b"\"#"),
-        };
         self.position += prefix_length;
         let content_start = self.position;
         while self.position < self.bytes.len() {
             if self.bytes[self.position..].starts_with(terminator) {
                 let value = self.source[content_start..self.position].to_owned();
                 self.position += terminator.len();
-                self.push(TokenKind::RawString(value, delimiter), start);
+                self.push(tag, start, value);
                 return Ok(());
             }
             self.position += self.source[self.position..]
@@ -590,12 +461,12 @@ impl Lexer<'_> {
             }
             if self.bytes[self.position] == b'"' {
                 self.position += 1;
-                self.push(TokenKind::String(value), start);
+                self.push(Tag::String, start, value);
                 return Ok(());
             }
             if self.starts_with(b"${") {
                 self.position += 2;
-                self.push(TokenKind::InterpolationStart(value), start);
+                self.push(Tag::InterpolationStart, start, value);
                 return self.lex_interpolation(start);
             }
             self.push_cooked_character(
@@ -621,12 +492,12 @@ impl Lexer<'_> {
             }
             if self.bytes[self.position] == b'"' {
                 self.position += 1;
-                self.push(TokenKind::InterpolationEnd(value), segment_start);
+                self.push(Tag::InterpolationEnd, segment_start, value);
                 return Ok(());
             }
             if self.starts_with(b"${") {
                 self.position += 2;
-                self.push(TokenKind::InterpolationMiddle(value), segment_start);
+                self.push(Tag::InterpolationMiddle, segment_start, value);
                 return self.lex_interpolation(interpolation_start);
             }
             self.push_cooked_character(
@@ -720,11 +591,12 @@ impl Lexer<'_> {
         self.bytes[self.position..].starts_with(spelling)
     }
 
-    fn push(&mut self, kind: TokenKind, start: usize) {
+    fn push(&mut self, tag: Tag, start: usize, text: String) {
         self.tokens.push(Token {
-            kind,
+            tag,
             span: Span::new(start, self.position),
             newline_before: std::mem::take(&mut self.saw_newline),
+            text,
         });
     }
 
@@ -732,25 +604,6 @@ impl Lexer<'_> {
         FrontendDiagnostic::lexical(Span::new(start, self.position), kind)
     }
 }
-
-const MULTI_CHARACTER_TOKENS: &[(&str, TokenKind)] = &[
-    ("..=", TokenKind::DotDotEqual),
-    ("==", TokenKind::EqualEqual),
-    ("!=", TokenKind::BangEqual),
-    ("<=", TokenKind::LessEqual),
-    (">=", TokenKind::GreaterEqual),
-    ("&&", TokenKind::AndAnd),
-    ("||", TokenKind::OrOr),
-    ("+=", TokenKind::PlusEqual),
-    ("-=", TokenKind::MinusEqual),
-    ("*=", TokenKind::StarEqual),
-    ("/=", TokenKind::SlashEqual),
-    ("%=", TokenKind::PercentEqual),
-    ("..", TokenKind::DotDot),
-    ("::", TokenKind::ColonColon),
-    ("->", TokenKind::Arrow),
-    ("=>", TokenKind::FatArrow),
-];
 
 fn is_ident_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_'
@@ -760,43 +613,14 @@ fn is_ident_continue(byte: u8) -> bool {
     is_ident_start(byte) || byte.is_ascii_digit()
 }
 
-fn keyword(spelling: &str) -> Option<TokenKind> {
-    Some(match spelling {
-        "fn" => TokenKind::Fn,
-        "let" => TokenKind::Let,
-        "mut" => TokenKind::Mut,
-        "const" => TokenKind::Const,
-        "struct" => TokenKind::Struct,
-        "enum" => TokenKind::Enum,
-        "match" => TokenKind::Match,
-        "impl" => TokenKind::Impl,
-        "effect" => TokenKind::Effect,
-        "handle" => TokenKind::Handle,
-        "with" => TokenKind::With,
-        "if" => TokenKind::If,
-        "else" => TokenKind::Else,
-        "catch" => TokenKind::Catch,
-        "return" => TokenKind::Return,
-        "for" => TokenKind::For,
-        "in" => TokenKind::In,
-        "pub" => TokenKind::Pub,
-        "where" => TokenKind::Where,
-        "true" => TokenKind::True,
-        "false" => TokenKind::False,
-        "trait" => TokenKind::Trait,
-        "while" => TokenKind::While,
-        "break" => TokenKind::Break,
-        "continue" => TokenKind::Continue,
-        "loop" => TokenKind::Loop,
-        "use" => TokenKind::Use,
-        "as" => TokenKind::As,
-        "extern" => TokenKind::Extern,
-        "mod" => TokenKind::Mod,
-        "super" => TokenKind::Super,
-        "requires" => TokenKind::Requires,
-        "unsafe" => TokenKind::Unsafe,
-        _ => return None,
-    })
+fn keyword(spelling: &str) -> Option<Tag> {
+    let first = *spelling.as_bytes().first()?;
+    if !is_ident_start(first) {
+        return None;
+    }
+    fixed_tokens_starting_with(first)
+        .find(|&(_, fixed)| fixed == spelling)
+        .map(|(tag, _)| tag)
 }
 
 pub(crate) fn is_keyword(spelling: &str) -> bool {
@@ -812,8 +636,12 @@ mod tests {
         lex(source)
             .expect("source should lex")
             .into_iter()
-            .map(|token| token.kind.tag())
+            .map(|token| token.tag)
             .collect()
+    }
+
+    fn tag_and_text(token: &Token) -> (Tag, &str) {
+        (token.tag, &token.text)
     }
 
     #[test]
@@ -904,16 +732,12 @@ mod tests {
     #[test]
     fn applies_boundaries_longest_match_and_decimal_rules() {
         let tokens = lex("mut_value 1..2 12.340 type self alias move test").unwrap();
-        assert!(matches!(&tokens[0].kind, TokenKind::Ident(value) if value == "mut_value"));
-        assert!(matches!(&tokens[1].kind, TokenKind::Integer(value) if value == "1"));
-        assert_eq!(tokens[2].kind.tag(), Tag::DotDot);
-        assert!(matches!(&tokens[3].kind, TokenKind::Integer(value) if value == "2"));
-        assert!(matches!(&tokens[4].kind, TokenKind::Float(value) if value == "12.340"));
-        assert!(
-            tokens[5..10]
-                .iter()
-                .all(|token| token.kind.tag() == Tag::Ident)
-        );
+        assert_eq!(tag_and_text(&tokens[0]), (Tag::Ident, "mut_value"));
+        assert_eq!(tag_and_text(&tokens[1]), (Tag::Integer, "1"));
+        assert_eq!(tokens[2].tag, Tag::DotDot);
+        assert_eq!(tag_and_text(&tokens[3]), (Tag::Integer, "2"));
+        assert_eq!(tag_and_text(&tokens[4]), (Tag::Float, "12.340"));
+        assert!(tokens[5..10].iter().all(|token| token.tag == Tag::Ident));
     }
 
     #[test]
@@ -938,26 +762,19 @@ mod tests {
     fn decodes_cooked_and_preserves_raw_strings() {
         let source = "\"a\\n\\t\\r\\0\\\\\\\"λ\" r\"a\\nb\" r#\"a\"b#\r\n\0\"#";
         let tokens = lex(source).unwrap();
-        assert!(matches!(&tokens[0].kind, TokenKind::String(value) if value == "a\n\t\r\0\\\"λ"));
-        assert!(matches!(
-            &tokens[1].kind,
-            TokenKind::RawString(value, RawStringDelimiter::Quote) if value == "a\\nb"
-        ));
-        assert!(matches!(
-            &tokens[2].kind,
-            TokenKind::RawString(value, RawStringDelimiter::HashQuote)
-                if value == "a\"b#\r\n\0"
-        ));
+        assert_eq!(tag_and_text(&tokens[0]), (Tag::String, "a\n\t\r\0\\\"λ"));
+        assert_eq!(tag_and_text(&tokens[1]), (Tag::RawString, "a\\nb"));
+        assert_eq!(
+            tag_and_text(&tokens[2]),
+            (Tag::HashRawString, "a\"b#\r\n\0")
+        );
     }
 
     #[test]
     fn nests_braces_and_interpolated_strings() {
         let tokens = lex(r#""a${outer(Item { field: "b${inner}" })}c${last}d""#).unwrap();
         assert_eq!(
-            tokens
-                .iter()
-                .map(|token| token.kind.tag())
-                .collect::<Vec<_>>(),
+            tokens.iter().map(|token| token.tag).collect::<Vec<_>>(),
             vec![
                 Tag::InterpolationStart,
                 Tag::Ident,
@@ -977,9 +794,9 @@ mod tests {
                 Tag::Eof,
             ]
         );
-        assert!(matches!(&tokens[0].kind, TokenKind::InterpolationStart(value) if value == "a"));
-        assert!(matches!(&tokens[12].kind, TokenKind::InterpolationMiddle(value) if value == "c"));
-        assert!(matches!(&tokens[14].kind, TokenKind::InterpolationEnd(value) if value == "d"));
+        assert_eq!(tokens[0].text, "a");
+        assert_eq!(tokens[12].text, "c");
+        assert_eq!(tokens[14].text, "d");
     }
 
     #[test]
